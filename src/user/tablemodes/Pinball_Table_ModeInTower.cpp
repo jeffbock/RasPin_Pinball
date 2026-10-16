@@ -316,11 +316,26 @@ bool PBEngine::pbeLoadInTower() {
         pbeSendConsole("WARNING: Failed to load avatarsprite.png");
     }
 
+    m_inTowerKnightPortraitId = gfxLoadSprite("InTowerKnightHeadshot256", "src/user/resources/textures/KnightHeadshot256.png",
+                                               GFX_PNG, GFX_NOMAP, GFX_CENTER, true, true);
+    m_inTowerPriestPortraitId = gfxLoadSprite("InTowerPriestHeadshot256", "src/user/resources/textures/WolfHeadshot256.png",
+                                               GFX_PNG, GFX_NOMAP, GFX_CENTER, true, true);
+    m_inTowerRangerPortraitId = gfxLoadSprite("InTowerRangerHeadshot256", "src/user/resources/textures/ArcherHeadshot256.png",
+                                               GFX_PNG, GFX_NOMAP, GFX_CENTER, true, true);
+    m_inTowerChampionBorderId = gfxLoadSprite("InTowerChampionBorder256", "src/user/resources/textures/CharacterCircle256.png",
+                                               GFX_PNG, GFX_NOMAP, GFX_CENTER, true, true);
+    gfxSetColor(m_inTowerKnightPortraitId, 255, 255, 255, 255);
+    gfxSetColor(m_inTowerPriestPortraitId, 255, 255, 255, 255);
+    gfxSetColor(m_inTowerRangerPortraitId, 255, 255, 255, 255);
+    gfxSetColor(m_inTowerChampionBorderId, 255, 255, 255, 255);
+
     if (m_DoorOpenId == NOSPRITE || m_DoorClosedId == NOSPRITE || m_DoorBlockedId == NOSPRITE ||
         m_DoorWall1Id == NOSPRITE || m_DoorWall2Id == NOSPRITE || m_DoorStairsId == NOSPRITE ||
         m_TowerSmallTopId == NOSPRITE || m_TowerSmallOpenId == NOSPRITE ||
         m_TowerSmallClosedId == NOSPRITE || m_TowerSectionId == NOSPRITE ||
-        m_DoorLeftId == NOSPRITE || m_DoorRightId == NOSPRITE || m_DoorMidId == NOSPRITE) {
+        m_DoorLeftId == NOSPRITE || m_DoorRightId == NOSPRITE || m_DoorMidId == NOSPRITE ||
+        m_inTowerKnightPortraitId == NOSPRITE || m_inTowerPriestPortraitId == NOSPRITE ||
+        m_inTowerRangerPortraitId == NOSPRITE || m_inTowerChampionBorderId == NOSPRITE) {
         pbeSendConsole("ERROR: Failed to load InTower door sprites");
         return (false);
     }
@@ -1056,7 +1071,8 @@ bool PBEngine::pbeRenderInTower(unsigned long currentTick, unsigned long lastTic
     } else if (m_inTowerFlowState == InTowerFlowState::EXIT_TOWER) {
         pbeSetStatusText(1, player.towerMissingChampion ? "Missing Champion" :
                             m_inTowerCriticalFailure ? "CRITICAL FAIL!" : "Defeated! Try Again");
-        if (currentTick - m_inTowerFlowStateStartTick >= 2000UL) {
+        const unsigned long exitDurationMs = 2000UL;
+        if (currentTick - m_inTowerFlowStateStartTick >= exitDurationMs) {
             player.towerMissingChampion = false;
             pbeExitMode(PBTableMode::MODE_INTOWER, currentTick);
             pbeEnterMode(PBTableMode::MODE_NORMAL_PLAY, currentTick);
@@ -1333,8 +1349,13 @@ bool PBEngine::pbeRenderInTower(unsigned long currentTick, unsigned long lastTic
         const std::string detail = player.towerMissingChampion ? "" : "The Drgon Awaits....";
         const float avatarScale = (float)(towerHalfHeight * 2) * 0.55f / 128.0f;
         const unsigned long exitElapsedMs = currentTick - m_inTowerFlowStateStartTick;
-        const float fadeProgress = exitElapsedMs > 1000UL
-                                       ? (float)(exitElapsedMs - 1000UL) / 1000.0f
+        const bool hasMissingChampionPortrait =
+            player.towerMissingChampion &&
+            m_inTowerOpenedRow >= 0 && m_inTowerOpenedRow < 5 &&
+            m_inTowerOpenedCol >= 0 && m_inTowerOpenedCol < 3;
+        const unsigned long blinkDurationMs = 1000UL;
+        const float fadeProgress = exitElapsedMs > blinkDurationMs
+                                       ? (float)(exitElapsedMs - blinkDurationMs) / 1000.0f
                                        : 0.0f;
         const float fadeAmount = fadeProgress > 1.0f ? 1.0f : fadeProgress;
         const unsigned int fadeAlpha = (unsigned int)((1.0f - fadeAmount) * 255.0f);
@@ -1347,7 +1368,45 @@ bool PBEngine::pbeRenderInTower(unsigned long currentTick, unsigned long lastTic
         if (!detail.empty()) gfxRenderString(m_StartMenuFontId, detail, towerCenterX, towerCenterY - towerHalfHeight / 4 - 65, 0, GFX_TEXTCENTER);
         gfxSetScaleFactor(m_StartMenuFontId, previousFontScale, false);
         gfxSetColor(m_StartMenuFontId, 255, 255, 255, 255);
-        if (m_inTowerAvatarId != NOSPRITE) {
+        if (hasMissingChampionPortrait) {
+            const DoorCell& door = grid.cells[m_inTowerOpenedRow][m_inTowerOpenedCol];
+            const unsigned int championPortraitId = door.requiredChampion == TowerChampion::KNIGHT
+                                                        ? m_inTowerKnightPortraitId
+                                                        : door.requiredChampion == TowerChampion::PRIEST
+                                                            ? m_inTowerPriestPortraitId
+                                                            : m_inTowerRangerPortraitId;
+            const float statusPortraitScale = door.requiredChampion == TowerChampion::KNIGHT ? 0.38f : 0.405f;
+            const int statusPortraitOffsetX = door.requiredChampion == TowerChampion::KNIGHT ? 25 :
+                                              door.requiredChampion == TowerChampion::PRIEST ? 27 : 37;
+            const int statusPortraitOffsetY = door.requiredChampion == TowerChampion::KNIGHT ? 31 :
+                                              door.requiredChampion == TowerChampion::PRIEST ? 27 : 22;
+            static constexpr float kStatusBorderScale = 0.60f;
+            const float characterScale = avatarScale * 128.0f / 256.0f * 0.75f;
+            const int characterCenterX = towerCenterX;
+            const int characterCenterY = towerCenterY + towerHalfHeight / 5 - 20;
+            const unsigned int characterAlpha = exitElapsedMs < blinkDurationMs
+                                                    ? ((exitElapsedMs / 250UL) % 2UL == 0UL ? 64 : 255)
+                                                    : fadeAlpha;
+            const float animatedCharacterScale = characterScale * (1.0f - fadeAmount);
+            const float animatedPortraitScale = animatedCharacterScale * statusPortraitScale / kStatusBorderScale;
+            const float statusPortraitCenterOffsetX =
+                (float)statusPortraitOffsetX + 128.0f * (statusPortraitScale - kStatusBorderScale);
+            const float statusPortraitCenterOffsetY =
+                (float)statusPortraitOffsetY + 128.0f * (statusPortraitScale - kStatusBorderScale);
+            const int portraitCenterX = characterCenterX +
+                (int)(statusPortraitCenterOffsetX * animatedCharacterScale / kStatusBorderScale);
+            const int portraitCenterY = characterCenterY +
+                (int)(statusPortraitCenterOffsetY * animatedCharacterScale / kStatusBorderScale);
+
+            gfxSetColor(championPortraitId, 255, 255, 255, characterAlpha);
+            gfxRenderSprite(championPortraitId, portraitCenterX, portraitCenterY,
+                            animatedPortraitScale, fadeAmount * 720.0f);
+            gfxSetColor(m_inTowerChampionBorderId, 255, 255, 255, fadeAlpha);
+            gfxRenderSprite(m_inTowerChampionBorderId, characterCenterX, characterCenterY,
+                            animatedCharacterScale, fadeAmount * 720.0f);
+            gfxSetColor(championPortraitId, 255, 255, 255, 255);
+            gfxSetColor(m_inTowerChampionBorderId, 255, 255, 255, 255);
+        } else if (m_inTowerAvatarId != NOSPRITE) {
             gfxSetSelectedTile(m_inTowerAvatarId, 0);
             gfxSetColor(m_inTowerAvatarId, 255, 255, 255, fadeAlpha);
             gfxRenderSprite(m_inTowerAvatarId, towerCenterX, towerCenterY + towerHalfHeight / 5 + 30,

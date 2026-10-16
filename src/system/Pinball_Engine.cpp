@@ -189,6 +189,10 @@ unsigned char g_NeoPixelSPIBuffer1[g_NeoPixelSPIBufferSize[1]];
     m_inTowerChallengeDoorOverrideRow = -1;
     m_inTowerChallengeDoorOverrideCol = -1;
     m_inTowerAvatarId = NOSPRITE;
+    m_inTowerKnightPortraitId = NOSPRITE;
+    m_inTowerPriestPortraitId = NOSPRITE;
+    m_inTowerRangerPortraitId = NOSPRITE;
+    m_inTowerChampionBorderId = NOSPRITE;
     m_inTowerAvatarOpenTick = 0;
     m_inTowerEnemyBaseId = NOSPRITE;
     for (int i = 0; i < 20; i++) m_inTowerEnemyInstanceIds[i] = NOSPRITE;
@@ -4548,4 +4552,3 @@ void PBEngine::neoPixelSnake(uint8_t baseR, uint8_t baseG, uint8_t baseB,
         }
     }
 }
-
