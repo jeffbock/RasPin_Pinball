@@ -771,6 +771,8 @@ bool AdjustWorkingDirectory(const char* exePath) {
     return true;
 }
 
+bool SetNeoPixelPulseMode(const stOutputDef& output, const stOutputPulse& pulse, bool on);
+
 // Version display function
 void ShowVersion() {
     std::string versionStr = "RasPin Pinball Engine v" + 
@@ -856,6 +858,8 @@ bool PBSimulatorProcessOutput() {
                     SetGpioLightMode(pulse.outputId, PB_OFF);
                 else if (output.boardType == PB_LED)
                     SetLedLightMode(pulse.outputId, PB_OFF);
+                else if (output.boardType == PB_NEOPIXEL)
+                    SetNeoPixelPulseMode(output, pulse, false);
                 else output.lastState = PB_OFF;
             }
             it = g_PBEngine.m_outputPulseMap.erase(it);
@@ -866,6 +870,8 @@ bool PBSimulatorProcessOutput() {
                     SetGpioLightMode(pulse.outputId, PB_OFF);
                 else if (output.boardType == PB_LED)
                     SetLedLightMode(pulse.outputId, PB_OFF);
+                else if (output.boardType == PB_NEOPIXEL)
+                    SetNeoPixelPulseMode(output, pulse, false);
                 else output.lastState = PB_OFF;
             }
             ++it;
@@ -1494,6 +1500,8 @@ void ProcessActivePulseOutputs() {
                     g_PBEngine.m_IOChip[outputDef.boardIndex].StageOutputPin(outputDef.pin, PB_ON);
                 } else if (outputDef.boardType == PB_LED && outputDef.boardIndex < g_PBEngine.m_numLEDChips) {
                     SetLedLightMode(pulse.outputId, PB_ON);
+                } else if (outputDef.boardType == PB_NEOPIXEL) {
+                    if (SetNeoPixelPulseMode(outputDef, pulse, true)) outputDef.lastState = PB_ON;
                 }
                 if (!(outputDef.boardType == PB_RASPI && outputDef.isLight) && outputDef.boardType != PB_LED)
                     outputDef.lastState = PB_ON;
@@ -1506,6 +1514,8 @@ void ProcessActivePulseOutputs() {
                     g_PBEngine.m_IOChip[outputDef.boardIndex].StageOutputPin(outputDef.pin, PB_OFF);
                 } else if (outputDef.boardType == PB_LED && outputDef.boardIndex < g_PBEngine.m_numLEDChips) {
                     SetLedLightMode(pulse.outputId, PB_OFF);
+                } else if (outputDef.boardType == PB_NEOPIXEL) {
+                    if (SetNeoPixelPulseMode(outputDef, pulse, false)) outputDef.lastState = PB_OFF;
                 }
                 if (!(outputDef.boardType == PB_RASPI && outputDef.isLight) && outputDef.boardType != PB_LED)
                     outputDef.lastState = PB_OFF;
@@ -1538,6 +1548,18 @@ void SendAllStagedNeoPixels() {
     }
 }
 
+bool SetNeoPixelPulseMode(const stOutputDef& output, const stOutputPulse& pulse, bool on) {
+    PBLightChain* chain = NeoPixelLightChain(static_cast<int>(output.boardIndex));
+    if (chain == nullptr) return false;
+    const uint32_t value = on ? pulse.lightArgb : 0xff000000u;
+    if (pulse.lightIndex == ALLNEOPIXELS) {
+        for (std::size_t i = 0; i < chain->Size(); ++i) chain->SetMode(i, value);
+    } else if (!chain->SetMode(pulse.lightIndex, value)) {
+        return false;
+    }
+    return true;
+}
+
 // Process NeoPixel output messages
 void ProcessNeoPixelOutputMessage(const stOutputMessage& message, stOutputDef& outputDef) {
     int boardIndex = outputDef.boardIndex;
@@ -1545,6 +1567,34 @@ void ProcessNeoPixelOutputMessage(const stOutputMessage& message, stOutputDef& o
     // Check if driver exists
     if (g_PBEngine.m_NeoPixelDriverMap.find(boardIndex) == g_PBEngine.m_NeoPixelDriverMap.end()) {
         return;  // Driver not initialized
+    }
+
+    if (g_PBEngine.m_outputPulseMap.find(message.outputId) != g_PBEngine.m_outputPulseMap.end())
+        return;
+
+    PBLightChain* chain = NeoPixelLightChain(boardIndex);
+    if (message.usePulse && (outputDef.onTimeMS > 0 || outputDef.offTimeMS > 0)) {
+        stOutputPulse pulse{};
+        pulse.outputId = message.outputId;
+        pulse.onTimeMS = outputDef.onTimeMS;
+        pulse.offTimeMS = outputDef.offTimeMS;
+        pulse.startTickMS = message.sentTick;
+        pulse.lightIndex = message.hasOptions
+            ? message.optionsCopy.neoPixelIndex : outputDef.neoPixelIndex;
+        if (message.hasOptions) {
+            const stOutputOptions& options = message.optionsCopy;
+            pulse.lightArgb = (static_cast<uint32_t>(static_cast<uint8_t>(options.brightness)) << 24) |
+                (static_cast<uint32_t>(options.neoPixelRed) << 16) |
+                (static_cast<uint32_t>(options.neoPixelGreen) << 8) |
+                options.neoPixelBlue;
+        }
+        if (pulse.lightIndex != ALLNEOPIXELS && !chain->Get(pulse.lightIndex)) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: NeoPixel pulse index is out of range");
+            return;
+        }
+        g_PBEngine.m_outputPulseMap[message.outputId] = pulse;
+        if (SetNeoPixelPulseMode(outputDef, pulse, true)) outputDef.lastState = PB_ON;
+        return;
     }
     
     // Get RGB values from message options
@@ -1555,7 +1605,6 @@ void ProcessNeoPixelOutputMessage(const stOutputMessage& message, stOutputDef& o
         uint8_t brightness = static_cast<uint8_t>(message.optionsCopy.brightness);
         unsigned int neoPixelIndex = message.optionsCopy.neoPixelIndex;  // Get index from options
         
-        PBLightChain* chain = NeoPixelLightChain(boardIndex);
         const uint32_t value = NeoPixelArgb(red, green, blue, brightness);
         if (neoPixelIndex == ALLNEOPIXELS) {
             for (std::size_t i = 0; i < chain->Size(); ++i) chain->SetMode(i, value);

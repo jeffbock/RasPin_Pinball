@@ -188,6 +188,8 @@ struct stOutputPulse {
     unsigned int onTimeMS;
     unsigned int offTimeMS;
     unsigned long startTickMS;
+    unsigned int lightIndex = ALLNEOPIXELS;
+    uint32_t lightArgb = 0xffffffffu;
 };
 
 // Timer structure for pbeSetTimer functionality

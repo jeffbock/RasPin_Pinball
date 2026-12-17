@@ -16,6 +16,8 @@ TLC outputs default to white. Set `color` to `red`, `green`, or `blue` for a sin
 
 `SendLightMsg(chainOutputId, lightId, argb)` sets a chain-local light, and `SendOutputLightMsg(outputId, argb)` resolves a configured GPIO or TLC output. Use `PB_ALL_LIGHTS` as the light ID to set an entire chain. `SendLightBlinkMsg` takes a chain output, light ID, main and alternate ARGB values, and their durations in milliseconds. GPIO lights are binary.
 
+An input configured with `autoPulse: true` triggers its referenced output for the output's `onMs` and `offMs` timing. GPIO and TLC light outputs pulse as before; a NeoPixel output pulses white on its configured `neo` pixel index (or the full chain when set to `ALLNEOPIXELS`), then black. This is separate from the independently unchanged pulse behavior for I/O-expander outputs.
+
 ### Generated light animations
 
 `src/user/light_animations.json` defines animations and single-step presets. Full builds generate `light_animations_generated.h` and reject invalid IDs, duplicate IDs, inconsistent step participants, invalid colors, and zero durations. An absent file generates no definitions; a deployed file that differs from the generated source fails the startup self-test.

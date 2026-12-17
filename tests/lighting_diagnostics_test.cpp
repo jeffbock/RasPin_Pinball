@@ -112,6 +112,26 @@ int main() {
     assert(g_outputDef[IDO_STARTLED].lastState == PB_OFF);
     g_outputDef[IDO_STARTLED].onTimeMS = 0;
     assert(g_outputDef[IDO_STARTLED].lastState == PB_OFF);
+    g_outputDef[IDO_NEOPIXEL0].onTimeMS = 10;
+    g_outputDef[IDO_NEOPIXEL0].offTimeMS = 10;
+    g_outputDef[IDO_NEOPIXEL0].neoPixelIndex = 1;
+    g_PBEngine.SendOutputMsg(PB_OMSG_NEOPIXEL, IDO_NEOPIXEL0, PB_ON, true);
+    assert(PBProcessOutput());
+    assert(g_PBEngine.m_outputPulseMap.count(IDO_NEOPIXEL0) == 1);
+    assert(g_NeoPixelNodeArray[0][1].currentRed == 255);
+    assert(g_NeoPixelNodeArray[0][1].currentGreen == 255);
+    assert(g_NeoPixelNodeArray[0][1].currentBlue == 255);
+    g_PBEngine.m_outputPulseMap.at(IDO_NEOPIXEL0).startTickMS = g_PBEngine.GetTickCountGfx() - 11;
+    assert(PBProcessOutput());
+    assert(g_NeoPixelNodeArray[0][1].currentRed == 0);
+    assert(g_NeoPixelNodeArray[0][1].currentGreen == 0);
+    assert(g_NeoPixelNodeArray[0][1].currentBlue == 0);
+    assert(g_PBEngine.m_outputPulseMap.count(IDO_NEOPIXEL0) == 1);
+    g_PBEngine.m_outputPulseMap.at(IDO_NEOPIXEL0).startTickMS = g_PBEngine.GetTickCountGfx() - 21;
+    assert(PBProcessOutput());
+    assert(g_PBEngine.m_outputPulseMap.count(IDO_NEOPIXEL0) == 0);
+    g_outputDef[IDO_NEOPIXEL0].onTimeMS = 0;
+    g_outputDef[IDO_NEOPIXEL0].offTimeMS = 0;
     const PBGeneratedLightValue gpioValues[] = {{0, 0xffffffffu}};
     const PBGeneratedLightStep gpioSteps[] = {{100000, gpioValues, 1}};
     const PBGeneratedLightAnimation gpioAnimation = {
