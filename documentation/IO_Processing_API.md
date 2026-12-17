@@ -99,8 +99,10 @@ bool PBProcessOutput();
 - Routes to appropriate hardware (I/O chips, LED chips, GPIO)
 - Manages pulse outputs (timed solenoid firing)
 - Handles LED sequences
-- Manages deferred LED messages during sequences
+- Updates TLC LEDs, explicitly configured GPIO lights, and NeoPixel chains through the shared lighting core
 - Updates hardware efficiently (staged writes)
+
+GPIO outputs are treated as lights only when their output definition explicitly sets `light` to `true`. See [LED Control API](LED_Control_API.md) for lighting configuration and compatibility.
 
 ---
 
@@ -493,9 +495,9 @@ Game Code → SendOutputMsg() → Push to Output Queue
                                      │
                                      ├──→ Pulse Mode? → Track in Pulse Map
                                      │
-                                     ├──→ LED Sequence Active? → Defer Message
+                                     ├──→ Light? → Update mode / animation state
                                      │
-                                     └──→ Stage/Send to Hardware
+                                     └──→ Resolve, stage, and send changed outputs
 ```
 
 ### Complete Loop Example

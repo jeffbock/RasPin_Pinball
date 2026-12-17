@@ -1076,7 +1076,7 @@ bool PBEngine::pbeRenderInTower(unsigned long currentTick, unsigned long lastTic
             player.towerMissingChampion = false;
             pbeExitMode(PBTableMode::MODE_INTOWER, currentTick);
             pbeEnterMode(PBTableMode::MODE_NORMAL_PLAY, currentTick);
-            m_tableState = PBTableState::PBTBL_MAIN;
+            pbeSetTableState(PBTableState::PBTBL_MAIN);
         }
     } else if (m_inTowerFlowState == InTowerFlowState::DRAGON_VIDEO) {
         pbeSetStatusText(1, "Dragon discovered!");
@@ -1089,7 +1089,7 @@ bool PBEngine::pbeRenderInTower(unsigned long currentTick, unsigned long lastTic
                 m_inTowerVideoLoaded = false;
             }
             m_dragonMultiballResult = 0;
-            m_tableState = PBTableState::PBTBL_DRAGONMULTIBALL;
+            pbeSetTableState(PBTableState::PBTBL_DRAGONMULTIBALL);
         }
     }
 

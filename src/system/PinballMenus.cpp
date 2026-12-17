@@ -35,5 +35,6 @@ std::map<unsigned int, std::string> g_diagnosticsMenu = {
     {1, "Run Benchmark"},
     {2, "I/O Overlay: "},
     {3, "Show FPS: "},
-    {4, "Show Console"}
+    {4, "Show Console"},
+    {5, "Light Test"}
 };

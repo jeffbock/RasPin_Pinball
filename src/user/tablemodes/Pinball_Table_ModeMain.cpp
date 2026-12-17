@@ -1041,7 +1041,7 @@ void PBEngine::pbeUpdateStateMain(stInputMessage inputMessage){
 
             if (nextPlayer < 0) {
                 // No more enabled players – go to game end
-                m_tableState = PBTableState::PBTBL_GAMEEND;
+                pbeSetTableState(PBTableState::PBTBL_GAMEEND);
                 m_tableSubScreenState = static_cast<int>(PBTBLGameEndState::GAMEEND_INIT);
                 m_gameEndInitialized = false;
                 pbeClearScreenRequests();
@@ -1054,7 +1054,7 @@ void PBEngine::pbeUpdateStateMain(stInputMessage inputMessage){
             // Transition to PlayerEnd to show "Player X" and eject the next ball
             m_playerEndNextPlayer  = nextPlayer;
             m_playerEndInitialized = false;
-            m_tableState           = PBTableState::PBTBL_PLAYEREND;
+            pbeSetTableState(PBTableState::PBTBL_PLAYEREND);
             m_tableSubScreenState  = static_cast<int>(PBTBLPlayerEndState::PLAYEREND_DISPLAY);
             pbeClearScreenRequests();
             pbeRequestScreen(PBTableState::PBTBL_PLAYEREND,
@@ -1105,7 +1105,7 @@ void PBEngine::pbeUpdateStateMain(stInputMessage inputMessage){
         ModeState& modeState = m_playerStates[m_currentPlayer].modeState;
         pbeExitMode(modeState.currentMode, GetTickCountGfx());
         pbeEnterMode(PBTableMode::MODE_INTOWER, GetTickCountGfx());
-        m_tableState = PBTableState::PBTBL_INTOWER;
+        pbeSetTableState(PBTableState::PBTBL_INTOWER);
     }
 
     // Update mode system (screen manager, mode state machine)

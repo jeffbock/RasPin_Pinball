@@ -5,6 +5,8 @@
 #include "Pinball_Engine.h"
 #include "Pinball.h"
 #include "PBSequences.h"
+#include "PBLightConfigValidation.h"
+#include "light_animations_generated.h"
 #include "PBDevice.h"
 #include <cmath>
 #include <algorithm>
@@ -109,14 +111,6 @@ unsigned char g_NeoPixelSPIBuffer1[g_NeoPixelSPIBufferSize[1]];
     m_sandboxWingTestState = 0;
     m_sandboxWingRotY = 0.0f;
     
-    // Initialize NeoPixel animation variables
-    m_sandboxNeoPixelAnimActive = false;
-    m_sandboxNeoPixelStepMode = false;  
-    m_sandboxNeoPixelPosition = 0;
-    m_sandboxNeoPixelMovingUp = true;
-    m_sandboxNeoPixelMaxPosition = 0;
-    m_sandboxNeoPixelAnimMode = 0;  // Default to original step animation
-
     // Simple Flip Mode variables
     m_RestartSimpleFlipMode = true;
     m_OverlayWasOnBeforeSimpleFlip = false;
@@ -539,6 +533,7 @@ bool PBEngine::pbeRenderScreen(unsigned long currentTick, unsigned long lastTick
         case PB_TESTSANDBOX: return pbeRenderTestSandbox(currentTick, lastTick); break;
         case PB_SIMPLEFLIPMODE: return pbeRenderSimpleFlipMode(currentTick, lastTick); break;
         case PB_HIGHSCORES: return pbeRenderHighScores(currentTick, lastTick); break;
+        case PB_LIGHTTEST: return pbeRenderLightTest(currentTick, lastTick); break;
         default:
             pbeSendConsole("ERROR: Unknown main state in pbeRenderScreen");
             return (false);
@@ -857,6 +852,11 @@ bool PBEngine::pbeRenderTestMode(unsigned long currentTick, unsigned long lastTi
     if (m_RestartTestMode) {
         m_LFON = false; m_RFON=false; m_LAON =false; m_RAON = false;
         m_CurrentOutputItem = 0;
+        m_testIOOutputs.clear();
+        for (unsigned int i = 0; i < NUM_OUTPUTS; ++i) {
+            if (IsDiagnosticIOOutput(g_outputDef[i]))
+                m_testIOOutputs.push_back(i);
+        }
         m_TestMode = PB_TESTINPUT;
         m_RestartTestMode = false;
     }
@@ -872,7 +872,7 @@ bool PBEngine::pbeRenderTestMode(unsigned long currentTick, unsigned long lastTi
     std::string temp;
 
     if (m_TestMode == PB_TESTINPUT) limit = NUM_INPUTS;
-    else limit = NUM_OUTPUTS;
+    else limit = static_cast<int>(m_testIOOutputs.size());
 
     gfxSetColor(m_defaultFontSpriteId, 255,255, 255, 255);
 
@@ -882,11 +882,11 @@ bool PBEngine::pbeRenderTestMode(unsigned long currentTick, unsigned long lastTi
     for (int i = 0; i < limit; i++) {
         #ifndef ENABLE_PINBALL_HARDWARE
             if (m_TestMode == PB_TESTINPUT)  temp = g_inputDef[i].inputName + "(" + g_inputDef[i].simMapKey + "): ";
-            else temp = g_outputDef[i].outputName + ": ";
+            else temp = g_outputDef[m_testIOOutputs[i]].outputName + ": ";
         #endif
         #ifdef ENABLE_PINBALL_HARDWARE
             if (m_TestMode == PB_TESTINPUT) temp = g_inputDef[i].inputName + ": ";
-            else temp = g_outputDef[i].outputName + ": ";
+            else temp = g_outputDef[m_testIOOutputs[i]].outputName + ": ";
         #endif
         
         if ((i == m_CurrentOutputItem) && (m_TestMode == PB_TESTOUTPUT)) gfxSetColor (m_defaultFontSpriteId, 255, 0, 0, 255);
@@ -896,8 +896,8 @@ bool PBEngine::pbeRenderTestMode(unsigned long currentTick, unsigned long lastTi
         gfxRenderString(m_defaultFontSpriteId, temp, 10 + ((i / 24) * 220), 60 + ((i % 24) * 26), 1, GFX_TEXTLEFT);
         
         // Print the state of the input (and highlight in RED) if ON
-        if (((g_inputDef[i].lastState == PB_ON) && (m_TestMode == PB_TESTINPUT)) || 
-            ((g_outputDef[i].lastState == PB_ON) && (m_TestMode == PB_TESTOUTPUT))) {
+        if ((m_TestMode == PB_TESTINPUT && g_inputDef[i].lastState == PB_ON) ||
+            (m_TestMode == PB_TESTOUTPUT && g_outputDef[m_testIOOutputs[i]].lastState == PB_ON)) {
             gfxSetColor(m_defaultFontSpriteId, 255,0, 0, 255);
             temp = "ON";
         }
@@ -926,6 +926,7 @@ std::string PBEngine::MainStateToString(PBMainState state) {
         case PB_TESTSANDBOX: return "TESTSANDBOX";
         case PB_SIMPLEFLIPMODE: return "SIMPLEFLIPMODE";
         case PB_HIGHSCORES: return "HIGHSCORES";
+        case PB_LIGHTTEST: return "LIGHTTEST";
         default: return "UNKNOWN";
     }
 }
@@ -1343,6 +1344,224 @@ bool PBEngine::pbeRenderDiagnostics(unsigned long currentTick, unsigned long las
      return (true);
 }
 
+const std::vector<PBEngine::LightTestEffect>& PBEngine::pbeLightTestEffects() const {
+    static const std::vector<LightTestEffect> effects = {
+        {"Original Step", &PBEngine::pbeLightTestOriginal},
+        {"Fade", &PBEngine::pbeLightTestFade},
+        {"Sweep", &PBEngine::pbeLightTestSweep},
+        {"Toggle", &PBEngine::pbeLightTestToggle},
+        {"Split Toggle", &PBEngine::pbeLightTestSplit},
+        {"Strobe", &PBEngine::pbeLightTestStrobe},
+        {"Snake", &PBEngine::pbeLightTestSnake}
+    };
+    return effects;
+}
+
+void PBEngine::pbeApplyLightPreset(const char* mode) {
+    if (!m_lightAnimationsValid || !mode) return;
+    std::vector<std::pair<std::string, unsigned int>> chains;
+    bool gpioAdded = false;
+    bool ledAdded = false;
+    std::set<unsigned int> neoBoards;
+    for (unsigned int i = 0; i < NUM_OUTPUTS; ++i) {
+        const stOutputDef& output = g_outputDef[i];
+        if (output.boardType == PB_RASPI && output.isLight && !gpioAdded) {
+            chains.push_back({"GPIO", i});
+            gpioAdded = true;
+        } else if (output.boardType == PB_LED && output.boardIndex < m_numLEDChips && !ledAdded) {
+            chains.push_back({"LED", i});
+            ledAdded = true;
+        } else if (output.boardType == PB_NEOPIXEL &&
+                   m_NeoPixelDriverMap.find(static_cast<int>(output.boardIndex)) != m_NeoPixelDriverMap.end() &&
+                   neoBoards.insert(output.boardIndex).second) {
+            chains.push_back({"NEO" + std::to_string(output.boardIndex), i});
+        }
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        for (unsigned int i = 0; i < g_LightPresetCount; ++i) {
+            const PBGeneratedLightPreset& preset = g_LightPresets[i];
+            if (!preset.mode || std::string(preset.mode) != mode || !preset.chain) continue;
+            const bool all = std::string(preset.chain) == "ALL";
+            if (all != (pass == 0)) continue;
+            for (const auto& chain : chains) {
+                if (!all && chain.first != preset.chain) continue;
+                stOutputOptions options{};
+                options.setLightPreset = &preset;
+                SendOutputMsg(PB_OMSG_LIGHT_PRESET, chain.second, PB_ON, false, &options);
+            }
+        }
+    }
+}
+
+void PBEngine::pbeBeginLightTest() {
+    m_lightTestChains.clear();
+    m_lightTestSelection = 0;
+    m_lightTestNamePage = 0;
+    LightTestChain gpio;
+    gpio.name = "GPIO LEDs";
+    gpio.gpio = true;
+    LightTestChain leds;
+    leds.name = "LED drivers";
+    for (unsigned int i = 0; i < NUM_OUTPUTS; ++i) {
+        const stOutputDef& output = g_outputDef[i];
+        if (output.boardType == PB_RASPI && output.isLight) gpio.outputs.push_back(i);
+        else if (output.boardType == PB_LED && output.boardIndex < m_numLEDChips)
+            leds.outputs.push_back(i);
+    }
+    if (!gpio.outputs.empty()) m_lightTestChains.push_back(gpio);
+    if (!leds.outputs.empty()) m_lightTestChains.push_back(leds);
+    std::set<unsigned int> neoBoards;
+    for (unsigned int i = 0; i < NUM_OUTPUTS; ++i) {
+        const stOutputDef& output = g_outputDef[i];
+        if (output.boardType != PB_NEOPIXEL ||
+            m_NeoPixelDriverMap.find(static_cast<int>(output.boardIndex)) == m_NeoPixelDriverMap.end() ||
+            !neoBoards.insert(output.boardIndex).second)
+            continue;
+        LightTestChain neo;
+        neo.name = "NeoPixel " + std::to_string(output.boardIndex);
+        neo.neoPixel = true;
+        neo.neoBoard = output.boardIndex;
+        neo.outputs.push_back(i);
+        neo.effects = pbeLightTestEffects();
+        const std::string chainName = "NEO" + std::to_string(output.boardIndex);
+        if (m_lightAnimationsValid) {
+            for (unsigned int animation = 0; animation < g_LightAnimationCount; ++animation) {
+                if (chainName == g_LightAnimations[animation].chain)
+                    neo.effects.push_back({g_LightAnimations[animation].name, nullptr,
+                                           &g_LightAnimations[animation]});
+            }
+        }
+        m_lightTestChains.push_back(neo);
+    }
+    pbeBlackoutLightTest();
+}
+
+void PBEngine::pbeBlackoutLightTest() {
+    if (m_LEDSequenceInfo.sequenceEnabled)
+        SendSeqMsg(nullptr, nullptr, PB_NOLOOP, PB_OFF);
+    for (LightTestChain& chain : m_lightTestChains) {
+        chain.choice = 0;
+        if (chain.neoPixel) {
+            SendOutputMsg(PB_OMSG_NEOPIXEL_SEQUENCE, chain.outputs[0], PB_OFF, false);
+            SendNeoPixelAllMsg(chain.outputs[0], 0, 0, 0);
+        } else {
+            if (!chain.outputs.empty())
+                SendOutputMsg(PB_OMSG_LIGHT_ANIMATION, chain.outputs[0], PB_OFF, false);
+            for (unsigned int id : chain.outputs) {
+                m_outputPulseMap.erase(id);
+                SendOutputMsg(g_outputDef[id].outputMsg, id, PB_OFF, false);
+            }
+        }
+    }
+}
+
+void PBEngine::pbeApplyLightTestChoice(LightTestChain& chain) {
+    if (chain.neoPixel) {
+        static const uint8_t colors[][3] = {
+            {0, 0, 0}, {255, 255, 255}, {255, 0, 0}, {0, 255, 0}, {0, 0, 255}
+        };
+        SendOutputMsg(PB_OMSG_NEOPIXEL_SEQUENCE, chain.outputs[0], PB_OFF, false);
+        const unsigned int color = chain.choice < 5 ? chain.choice : 0;
+        SendNeoPixelAllMsg(chain.outputs[0], colors[color][0], colors[color][1], colors[color][2]);
+        if (chain.choice >= 5 && chain.effects[chain.choice - 5].generated) {
+            stOutputOptions options{};
+            options.setLightAnimation = chain.effects[chain.choice - 5].generated;
+            SendOutputMsg(PB_OMSG_LIGHT_ANIMATION, chain.outputs[0], PB_ON, false, &options);
+        }
+    } else {
+        if (!chain.outputs.empty())
+            SendOutputMsg(PB_OMSG_LIGHT_ANIMATION, chain.outputs[0], PB_OFF, false);
+        for (std::size_t i = 0; i < chain.outputs.size(); ++i) {
+            const unsigned int id = chain.outputs[i];
+            const bool on = chain.choice == 1 || (chain.choice >= 2 && chain.choice - 2 == i);
+            SendOutputMsg(g_outputDef[id].outputMsg, id, on ? PB_ON : PB_OFF, false);
+        }
+    }
+}
+
+bool PBEngine::pbeRenderLightTest(unsigned long currentTick, unsigned long lastTick) {
+    if (!pbeLoadDefaultBackground()) return false;
+    gfxClear(0.0f, 0.0f, 0.0f, 1.0f, false);
+    pbeRenderDefaultBackground(currentTick, lastTick);
+    gfxSetColor(m_defaultFontSpriteId, 255, 255, 255, 255);
+    gfxRenderString(m_defaultFontSpriteId,
+        "Light Test: Flippers select, Activate changes, Reset pages, Start exits",
+        10, 5, 1, GFX_TEXTLEFT);
+    static const char* colors[] = {"Black", "White", "Red", "Green", "Blue"};
+    for (std::size_t i = 0; i < m_lightTestChains.size(); ++i) {
+        LightTestChain& chain = m_lightTestChains[i];
+        std::string choice;
+        if (chain.neoPixel) {
+            if (chain.choice < 5) choice = colors[chain.choice];
+            else {
+                const LightTestEffect& effect = chain.effects[chain.choice - 5];
+                choice = effect.name;
+                if (effect.step) (this->*effect.step)(chain.outputs[0]);
+            }
+        } else if (chain.choice == 0) choice = "All OFF";
+        else if (chain.choice == 1) choice = "All ON";
+        else choice = "ID " + std::to_string(chain.choice - 2) + " - " +
+                      g_outputDef[chain.outputs[chain.choice - 2]].outputName;
+        gfxSetColor(m_defaultFontSpriteId, i == m_lightTestSelection ? 255 : 200,
+                    i == m_lightTestSelection ? 165 : 200,
+                    i == m_lightTestSelection ? 0 : 200, 255);
+        gfxRenderString(m_defaultFontSpriteId, chain.name + ": " + choice,
+                        20, 45 + static_cast<int>(i) * 32, 1, GFX_TEXTLEFT);
+    }
+    gfxSetColor(m_defaultFontSpriteId, 255, 255, 255, 255);
+    const int detailsY = 65 + static_cast<int>(m_lightTestChains.size()) * 32;
+    gfxRenderString(m_defaultFontSpriteId,
+        "Enabled chains: " + std::to_string(m_lightTestChains.size()),
+        20, detailsY, 1, GFX_TEXTLEFT);
+    if (m_lightTestChains.empty()) return true;
+    const LightTestChain& selected = m_lightTestChains[m_lightTestSelection];
+    const unsigned int count = selected.neoPixel ? g_NeoPixelSize[selected.neoBoard] :
+                               static_cast<unsigned int>(selected.outputs.size());
+    gfxRenderString(m_defaultFontSpriteId, selected.name + " length: " + std::to_string(count),
+                    20, detailsY + 28, 1, GFX_TEXTLEFT);
+    bool unnamed = selected.neoPixel;
+    if (selected.neoPixel) {
+        for (unsigned int i = 0; i < count; ++i) {
+            const PBNeoPixelDefinition& def = g_NeoPixelDefinitions[selected.neoBoard][i];
+            if (!def.defaultId || !def.defaultName) unnamed = false;
+        }
+    }
+    if (unnamed) {
+        gfxRenderString(m_defaultFontSpriteId, "IDs: 0.." + std::to_string(count - 1),
+                        20, detailsY + 56, 1, GFX_TEXTLEFT);
+    } else {
+        const unsigned int start = m_lightTestNamePage * 12;
+        for (unsigned int i = start; i < count && i < start + 12; ++i) {
+            std::string name = selected.neoPixel ?
+                std::string(g_NeoPixelDefinitions[selected.neoBoard][i].id) + " - " +
+                    g_NeoPixelDefinitions[selected.neoBoard][i].name :
+                g_outputDef[selected.outputs[i]].outputName;
+            gfxRenderString(m_defaultFontSpriteId, std::to_string(i) + ": " + name,
+                            20, detailsY + 56 + static_cast<int>(i - start) * 25, 1, GFX_TEXTLEFT);
+        }
+    }
+    return true;
+}
+
+void PBEngine::pbeLightTestFade(unsigned int id) {
+    neoPixelGradualFade(255, 0, 0, 0, 0, 255, id, 100, 3000, false, true);
+}
+void PBEngine::pbeLightTestSweep(unsigned int id) {
+    neoPixelSweepFromEnds(0, 255, 0, 128, 0, 128, id, 100, 4000, false, true);
+}
+void PBEngine::pbeLightTestToggle(unsigned int id) {
+    neoPixelToggle(0, 255, 255, 255, 255, 0, 0, 255, 0, 255, 0, 0, 0x0f, id, 200, 0, true);
+}
+void PBEngine::pbeLightTestSplit(unsigned int id) {
+    neoPixelSplitToggle(128, 0, 128, 255, 165, 0, id, 400, 0, true);
+}
+void PBEngine::pbeLightTestStrobe(unsigned int id) {
+    neoPixelStrobe(255, 255, 255, id, 2000, 20000, true);
+}
+void PBEngine::pbeLightTestSnake(unsigned int id) {
+    neoPixelSnake(0, 0, 64, 255, 0, 0, 10, true, id, 100);
+}
+
 // Test Sandbox Screen
 
 bool PBEngine::pbeLoadTestSandbox(){
@@ -1391,9 +1610,6 @@ bool PBEngine::pbeLoadTestSandbox(){
         }
     }
     
-    // Note: Sandbox NeoPixel test code removed - use NeoPixel drivers from g_outputDef instead
-    // The NeoPixel drivers are now created automatically during pbeSetupIO() based on g_outputDef
-    // and use pre-allocated arrays from g_NeoPixelNodeArray to avoid dynamic memory allocation
     
     // Load 3D D20 dice model and create instances for the sandbox test
     if (!m_sandboxDiceLoaded) {
@@ -1603,33 +1819,7 @@ bool PBEngine::pbeRenderTestSandbox(unsigned long currentTick, unsigned long las
     gfxSetColor(m_defaultFontSpriteId, 255, 64, 64, 255);
     gfxRenderShadowString(m_defaultFontSpriteId, "Left Flipper" + lfState + ":", centerX - 200, startY, 1, GFX_TEXTLEFT, 0, 0, 0, 255, 2);
     gfxSetColor(m_defaultFontSpriteId, 255, 255, 255, 255);
-    gfxRenderShadowString(m_defaultFontSpriteId, "Sequence Test", centerX + 50, startY, 1, GFX_TEXTLEFT, 0, 0, 0, 255, 2);
-    
-    // Right Flipper - Bright RED (lighter, more vibrant)
-    std::string rfState = m_RFON ? " (ON)" : " (OFF)";
-    gfxSetColor(m_defaultFontSpriteId, 255, 64, 64, 255);
-    gfxRenderShadowString(m_defaultFontSpriteId, "Right Flipper" + rfState + ":", centerX - 200, startY + lineSpacing, 1, GFX_TEXTLEFT, 0, 0, 0, 255, 2);
-    gfxSetColor(m_defaultFontSpriteId, 255, 255, 255, 255);
-    std::string neoPixelMode = m_sandboxNeoPixelStepMode ? "NeoPixel Test (Step Mode)" : "NeoPixel Test (Timer Mode)";
-    std::string animMode;
-    switch(m_sandboxNeoPixelAnimMode) {
-        case 0: animMode = "Original Step"; break;
-        case 1: animMode = "Gradual Fade"; break;
-        case 2: animMode = "Sweep From Ends"; break;
-        case 3: animMode = "Toggle"; break;
-        case 4: animMode = "Split Toggle"; break;
-        case 5: animMode = "Strobe"; break;
-        case 6: animMode = "Snake"; break;
-        default: animMode = "Unknown"; break;
-    }
-    std::string neoPixelInfo = neoPixelMode + " - " + animMode;
-    gfxRenderShadowString(m_defaultFontSpriteId, "Toggle NeoPixel Anim", centerX + 50, startY + lineSpacing, 1, GFX_TEXTLEFT, 0, 0, 0, 255, 2);
-    
-    // Reset Button - Show mode cycling
-    gfxSetColor(m_defaultFontSpriteId, 255, 200, 0, 255);
-    gfxRenderShadowString(m_defaultFontSpriteId, "Reset Button:", centerX - 180, startY + (1.6 * lineSpacing), 1, GFX_TEXTLEFT, 0, 0, 0, 255, 2);
-    gfxSetColor(m_defaultFontSpriteId, 255, 255, 255, 255);
-    gfxRenderShadowString(m_defaultFontSpriteId, "Cycle Mode: " + animMode, centerX + 50, startY + (1.6 * lineSpacing), 1, GFX_TEXTLEFT, 0, 0, 0, 255, 2);
+    gfxRenderShadowString(m_defaultFontSpriteId, "Output Test", centerX + 50, startY, 1, GFX_TEXTLEFT, 0, 0, 0, 255, 2);
     
     // Left Activate - Bright Cyan-Blue (like blue LED light)
     std::string laState = m_LAON ? " (ON)" : " (OFF)";
@@ -2251,6 +2441,7 @@ void PBEngine::pbeForceUpdateState() {
 }
 
 void PBEngine::pbeUpdateState(stInputMessage inputMessage){
+    const PBMainState previousMainState = m_mainState;
     
     // Handle timer messages
     if (inputMessage.inputMsg == PB_IMSG_TIMER) {
@@ -2385,6 +2576,7 @@ void PBEngine::pbeUpdateState(stInputMessage inputMessage){
                         g_PBEngine.m_soundSystem.pbsPlayEffect(SOUNDCLICK);
                     }
                     break;
+                    case (5): pbeBeginLightTest(); m_mainState = PB_LIGHTTEST; break;
                     default: break;
                 }
             }
@@ -2419,7 +2611,7 @@ void PBEngine::pbeUpdateState(stInputMessage inputMessage){
             }
 
             // Check the mode and send output message if needed
-            if (m_TestMode == PB_TESTOUTPUT) {
+            if (m_TestMode == PB_TESTOUTPUT && !m_testIOOutputs.empty()) {
                 // Send the output message to the output queue - this will be connected to HW
                 if (inputMessage.inputMsg == PB_IMSG_BUTTON && inputMessage.inputState == PB_ON && (!m_LAON && !m_RAON)) {
                     if (inputMessage.inputId == IDI_LFLIP) {
@@ -2427,29 +2619,21 @@ void PBEngine::pbeUpdateState(stInputMessage inputMessage){
                     }
                     // If either right button is pressed, add 1 to m_currentMenuItem
                     if (inputMessage.inputId == IDI_RFLIP) {
-                        if (m_CurrentOutputItem < (NUM_OUTPUTS -1)) m_CurrentOutputItem++;
+                        if (m_CurrentOutputItem + 1 < m_testIOOutputs.size()) m_CurrentOutputItem++;
                     }
                 }
 
                 if ((inputMessage.inputId == IDI_RACTIVATE) || (inputMessage.inputId == IDI_LACTIVATE)) {
-                    // Handle NeoPixel outputs: press = white, release = black
-                    if (g_outputDef[m_CurrentOutputItem].boardType == PB_NEOPIXEL) {
-                        if (inputMessage.inputState == PB_ON) {
-                            SendNeoPixelAllMsg(m_CurrentOutputItem, 255, 255, 255, 255);
-                            g_outputDef[m_CurrentOutputItem].lastState = PB_ON;
-                        } else {
-                            SendNeoPixelAllMsg(m_CurrentOutputItem, 0, 0, 0, 255);
-                            g_outputDef[m_CurrentOutputItem].lastState = PB_OFF;
-                        }
-                    } else if (inputMessage.inputState == PB_ON) {
+                    if (inputMessage.inputState == PB_ON) {
+                        const unsigned int outputId = m_testIOOutputs[m_CurrentOutputItem];
                         // Regular outputs - toggle state and send message on press
-                        if (g_outputDef[m_CurrentOutputItem].lastState == PB_ON) g_outputDef[m_CurrentOutputItem].lastState = PB_OFF;
-                        else g_outputDef[m_CurrentOutputItem].lastState = PB_ON;
+                        if (g_outputDef[outputId].lastState == PB_ON) g_outputDef[outputId].lastState = PB_OFF;
+                        else g_outputDef[outputId].lastState = PB_ON;
 
                         // Send the message to the output queue using SendOutputMsg function
-                        SendOutputMsg(g_outputDef[m_CurrentOutputItem].outputMsg, 
-                                    m_CurrentOutputItem,  // Use array index as ID
-                                    g_outputDef[m_CurrentOutputItem].lastState, 
+                        SendOutputMsg(g_outputDef[outputId].outputMsg,
+                                    outputId,
+                                    g_outputDef[outputId].lastState,
                                     false);
                     }
                 }
@@ -2469,6 +2653,38 @@ void PBEngine::pbeUpdateState(stInputMessage inputMessage){
             // Send the output message to the output queue - this will be connected to HW
 
 
+            break;
+        }
+        case PB_LIGHTTEST: {
+            if (inputMessage.inputMsg != PB_IMSG_BUTTON || inputMessage.inputState != PB_ON) break;
+            if (inputMessage.inputId == IDI_START) {
+                pbeBlackoutLightTest();
+                m_mainState = PB_DIAGNOSTICS;
+                m_RestartDiagnostics = true;
+                break;
+            }
+            if (m_lightTestChains.empty()) break;
+            if (inputMessage.inputId == IDI_LFLIP && m_lightTestSelection > 0) {
+                --m_lightTestSelection;
+                m_lightTestNamePage = 0;
+            } else if (inputMessage.inputId == IDI_RFLIP &&
+                       m_lightTestSelection + 1 < m_lightTestChains.size()) {
+                ++m_lightTestSelection;
+                m_lightTestNamePage = 0;
+            } else if (inputMessage.inputId == IDI_RESET) {
+                const LightTestChain& chain = m_lightTestChains[m_lightTestSelection];
+                const unsigned int count = chain.neoPixel ? g_NeoPixelSize[chain.neoBoard] :
+                                           static_cast<unsigned int>(chain.outputs.size());
+                m_lightTestNamePage = (m_lightTestNamePage + 1) % ((count + 11) / 12);
+            } else if (inputMessage.inputId == IDI_LACTIVATE || inputMessage.inputId == IDI_RACTIVATE) {
+                LightTestChain& chain = m_lightTestChains[m_lightTestSelection];
+                const unsigned int choices = chain.neoPixel ?
+                    static_cast<unsigned int>(5 + chain.effects.size()) :
+                    static_cast<unsigned int>(2 + chain.outputs.size());
+                if (inputMessage.inputId == IDI_RACTIVATE) chain.choice = (chain.choice + 1) % choices;
+                else chain.choice = (chain.choice + choices - 1) % choices;
+                pbeApplyLightTestChoice(chain);
+            }
             break;
         }
         case PB_SETTINGS: {
@@ -2616,82 +2832,6 @@ void PBEngine::pbeUpdateState(stInputMessage inputMessage){
                 }
             }
             
-            // Handle NeoPixel animation timer (only active in timer mode)
-            if (inputMessage.inputMsg == PB_IMSG_TIMER && 
-                inputMessage.inputId == SANDBOX_NEOPIXEL_TIMER_ID &&
-                m_sandboxNeoPixelAnimActive &&
-                !m_sandboxNeoPixelStepMode) {  // Only process in timer mode
-                
-                // Call the appropriate animation function based on mode
-                switch(m_sandboxNeoPixelAnimMode) {
-                    case 0:
-                        // Original step animation
-                        sandboxNeoPixelStep();
-                        break;
-                    case 1:
-                        // Gradual fade: Red to Blue over 3 seconds, bidirectional loop
-                        neoPixelGradualFade(255, 0, 0,  // Start: Red
-                                          0, 0, 255,    // End: Blue
-                                          IDO_NEOPIXEL0, 
-                                          100,          // Update every 50ms
-                                          3000,         // 3 second duration
-                                          false,        // Don't restart (use loop instead)
-                                          true);        // Loop bidirectionally
-                        break;
-                    case 2:
-                        // Sweep from ends: Green to Purple over 4 seconds, bidirectional loop
-                        neoPixelSweepFromEnds(0, 255, 0,  // Start: Green
-                                            128, 0, 128,  // End: Purple
-                                            IDO_NEOPIXEL0,
-                                            100,          // Update every 100ms
-                                            4000,         // 4 second duration
-                                            false,        // Don't restart (use loop instead)
-                                            true);        // Loop bidirectionally
-                        break;
-                    case 3:
-                        // Toggle: Cyan, Yellow, Green, Red rotating pattern
-                        neoPixelToggle(0, 255, 255,    // Color 1: Cyan
-                                      255, 255, 0,     // Color 2: Yellow
-                                      0, 255, 0,       // Color 3: Green
-                                      255, 0, 0,       // Color 4: Red
-                                      0x0F,            // Mask: all 4 colors active (0b1111)
-                                      IDO_NEOPIXEL0,
-                                      200,             // Shift every 200ms
-                                      0,               // Duration ignored when looping
-                                      true);           // Loop continuously
-                        break;
-                    case 4:
-                        // Split Toggle: Purple and Orange, swapping halves
-                        neoPixelSplitToggle(128, 0, 128,  // Start: Purple
-                                           255, 165, 0,   // End: Orange
-                                           IDO_NEOPIXEL0,
-                                           400,           // Toggle every 400ms
-                                           0,             // Duration ignored when looping
-                                           true);         // Loop continuously
-                        break;
-                    case 5:
-                        // Strobe: White light with 2000ms off time, accelerating over 20 seconds
-                        neoPixelStrobe(255, 255, 255,  // White color
-                                      IDO_NEOPIXEL0,
-                                      2000,            // 2000ms off time (5ms on is fixed)
-                                      20000,           // 20 second overall duration with acceleration
-                                      true);           // Loop continuously
-                        break;
-                    case 6:
-                        // Snake: Blue base with red snake, length 10, wrap mode enabled, 100ms step time
-                        neoPixelSnake(0, 0, 64,        // Base: Dark Blue
-                                     255, 0, 0,        // Snake: Red
-                                     10,               // Snake length: 10 pixels
-                                     true,             // Wrap mode: enabled
-                                     IDO_NEOPIXEL0,
-                                     100);             // Step every 100ms
-                        break;
-                }
-                
-                // Set next timer
-                pbeSetTimer(SANDBOX_NEOPIXEL_TIMER_ID, SANDBOX_NEOPIXEL_TIMER_INTERVAL_MS);
-            }
-            
             if (inputMessage.inputMsg == PB_IMSG_BUTTON && inputMessage.inputState == PB_ON) {
                 
                 // Start button exits to Start Menu
@@ -2746,12 +2886,6 @@ void PBEngine::pbeUpdateState(stInputMessage inputMessage){
                         m_simpleFlipEjector = nullptr;  // Will be deleted by pbeClearDevices
                     }
                     
-                    // Clean up NeoPixel animation state and timer
-                    if (m_sandboxNeoPixelAnimActive) {
-                        pbeTimerStop(SANDBOX_NEOPIXEL_TIMER_ID);
-                        m_sandboxNeoPixelAnimActive = false;
-                    }
-                    
                     // Clear all devices when exiting sandbox
                     pbeClearDevices();
                     
@@ -2764,118 +2898,8 @@ void PBEngine::pbeUpdateState(stInputMessage inputMessage){
                 
                 // Left Flipper - Test 1
                 if (inputMessage.inputId == IDI_LFLIP) {
-                    static int testCount = 0;
-
-                    if (testCount % 3 == 0) {  
-                        // Sending Test Messages
-                        SendOutputMsg(PB_OMSG_GENERIC_IO, IDO_LSLING, PB_ON, true);
-                        SendOutputMsg(PB_OMSG_GENERIC_IO, IDO_EJECT, PB_ON, true);
-
-                        // Note: RGB LED test code commented out - these IDs refer to non-existent hardware in current config
-                        // SendRGBMsg(IDO_LED2, IDO_LED3, IDO_LED4, PB_LEDCYAN, PB_ON, false);
-                        // SendRGBMsg(IDO_LED5, IDO_LED6, IDO_LED7, PB_LEDYELLOW, PB_ON, false);
-                        // SendRGBMsg(IDO_LED8, IDO_LED9, IDO_LED10, PB_LEDPURPLE, PB_ON, false);
-                    }
-                    else if (testCount % 3 == 1) {
-                        // Turn on RGB color cycle sequence
-                        SendSeqMsg(&PBSeq_RGBColorCycle, PBSeq_RGBColorCycleMask, PB_LOOP, PB_ON);
-                    }
-                    else {
-                        // Turn off RGB color cycle sequence
-                        SendSeqMsg(&PBSeq_RGBColorCycle, PBSeq_RGBColorCycleMask, PB_LOOP, PB_OFF);
-                    }       
-                    
-                    testCount++;
-                }
-                
-                // Reset Button - Cycle through NeoPixel animation modes
-                if (inputMessage.inputId == IDI_RESET) {
-                    // Stop current animation if active
-                    if (m_sandboxNeoPixelAnimActive) {
-                        SendNeoPixelAllMsg(IDO_NEOPIXEL0, PB_LEDBLUE, 32);
-                        m_sandboxNeoPixelAnimActive = false;
-                        pbeTimerStop(SANDBOX_NEOPIXEL_TIMER_ID);
-                    }
-                    
-                    // Cycle to next mode
-                    m_sandboxNeoPixelAnimMode = (m_sandboxNeoPixelAnimMode + 1) % 7;
-                }
-                
-                // Right Flipper - NeoPixel Animation Test
-                if (inputMessage.inputId == IDI_RFLIP) {
-                    if (!m_sandboxNeoPixelAnimActive) {
-                        // Start animation
-                        m_sandboxNeoPixelAnimActive = true;
-                        
-                        // Initialize based on mode
-                        if (m_sandboxNeoPixelAnimMode == 0) {
-                            // Original step animation needs initialization
-                            SendNeoPixelAllMsg(IDO_NEOPIXEL0, PB_LEDBLUE, 32);  // Dark blue (brightness 32)
-                            m_sandboxNeoPixelPosition = -1;  // Start at position -1
-                            m_sandboxNeoPixelMovingUp = true;
-                            
-                            // Get the number of LEDs in the NeoPixel chain
-                            if (m_NeoPixelDriverMap.find(0) != m_NeoPixelDriverMap.end()) {
-                                unsigned int numLEDs = m_NeoPixelDriverMap.at(0).GetNumLEDs();
-                                m_sandboxNeoPixelMaxPosition = (numLEDs >= 1) ? (numLEDs - 1) : 0;
-                            } else {
-                                m_sandboxNeoPixelMaxPosition = 0;
-                            }
-                        }
-                        // New animation modes handle their own initialization
-                        
-                        // In step mode, do first step. In timer mode, start timer.
-                        if (m_sandboxNeoPixelStepMode) {
-                            // Step mode: perform first animation step immediately
-                            switch(m_sandboxNeoPixelAnimMode) {
-                                case 0: sandboxNeoPixelStep(); break;
-                                case 1: 
-                                    neoPixelGradualFade(255, 0, 0, 0, 0, 255, IDO_NEOPIXEL0, 50, 3000, true);
-                                    break;
-                                case 2:
-                                    neoPixelSweepFromEnds(0, 255, 0, 128, 0, 128, IDO_NEOPIXEL0, 50, 4000, true);
-                                    break;
-                                case 5:
-                                    neoPixelStrobe(255, 255, 255, IDO_NEOPIXEL0, 2000, 0, true, true);
-                                    break;
-                                case 6:
-                                    neoPixelSnake(0, 0, 64, 255, 0, 0, 10, true, IDO_NEOPIXEL0, 100);
-                                    break;
-                            }
-                        } else {
-                            // Timer mode: start timer for animation
-                            // For strobe mode, reset state when starting
-                            if (m_sandboxNeoPixelAnimMode == 5) {
-                                neoPixelStrobe(255, 255, 255, IDO_NEOPIXEL0, 2000, 20000, true, true);
-                            }
-                            pbeSetTimer(SANDBOX_NEOPIXEL_TIMER_ID, SANDBOX_NEOPIXEL_TIMER_INTERVAL_MS);
-                        }
-                    } else {
-                        // Animation already active
-                        if (m_sandboxNeoPixelStepMode) {
-                            // Step mode: advance one step
-                            switch(m_sandboxNeoPixelAnimMode) {
-                                case 0: sandboxNeoPixelStep(); break;
-                                case 1:
-                                    neoPixelGradualFade(255, 0, 0, 0, 0, 255, IDO_NEOPIXEL0, 50, 3000, true);
-                                    break;
-                                case 2:
-                                    neoPixelSweepFromEnds(0, 255, 0, 128, 0, 128, IDO_NEOPIXEL0, 50, 4000, true);
-                                    break;
-                                case 5:
-                                    neoPixelStrobe(255, 255, 255, IDO_NEOPIXEL0, 95, 0, true);
-                                    break;
-                                case 6:
-                                    neoPixelSnake(0, 0, 64, 255, 0, 0, 10, true, IDO_NEOPIXEL0, 100);
-                                    break;
-                            }
-                        } else {
-                            // Timer mode: toggle off (stop animation)
-                            SendNeoPixelAllMsg(IDO_NEOPIXEL0, PB_LEDBLUE, 32);
-                            m_sandboxNeoPixelAnimActive = false;
-                            pbeTimerStop(SANDBOX_NEOPIXEL_TIMER_ID);
-                        }
-                    }
+                    SendOutputMsg(PB_OMSG_GENERIC_IO, IDO_LSLING, PB_ON, true);
+                    SendOutputMsg(PB_OMSG_GENERIC_IO, IDO_EJECT, PB_ON, true);
                 }
                 
                 // Left Activate - Test 3 - Video Playback Test (Toggle fade in/out)
@@ -2992,6 +3016,15 @@ void PBEngine::pbeUpdateState(stInputMessage inputMessage){
 
         default: break;
     }
+    if (m_mainState == PB_STARTMENU && !m_preGamePresetApplied) {
+        pbeApplyLightPreset("pregame");
+        m_preGamePresetApplied = true;
+    } else if (m_mainState == PB_PLAYGAME || m_mainState == PB_TESTSANDBOX ||
+               m_mainState == PB_SIMPLEFLIPMODE) {
+        m_preGamePresetApplied = false;
+    }
+    if (m_mainState == PB_PLAYGAME && previousMainState != PB_PLAYGAME)
+        m_tablePresetInitialized = false;
 }
 
 // Scans the I2C bus for all known peripheral device types and populates member variables.
@@ -3112,6 +3145,31 @@ void PBEngine::pbeScanI2CBus()
 // Function checks the input / output structures for errors and if Raspberry Pi, sets up the GPIO pins
 bool PBEngine::pbeSetupIO()
 {
+    std::string animationConfigError;
+    m_lightAnimationsValid = PBValidateLightConfigFile(
+            "src/user/light_animations.json", g_LightAnimationsConfigBytes,
+            g_LightAnimationsConfigSize, g_LightAnimationsConfigPresent, animationConfigError);
+    if (!m_lightAnimationsValid) {
+        pbeSendConsole("RasPin: ERROR: " + animationConfigError);
+        m_PassSelfTest = false;
+    } else if (!PBValidateLightConfigFile(
+                   "src/user/io_definitions.json", g_LightAnimationsIOBytes,
+                   g_LightAnimationsIOSize, true, animationConfigError)) {
+        pbeSendConsole("RasPin: ERROR: " + animationConfigError);
+        m_lightAnimationsValid = false;
+        m_PassSelfTest = false;
+    } else if (!g_LightAnimationsConfigPresent) {
+        pbeSendConsole("RasPin: INFO: No light animation configuration; using empty definitions");
+    }
+    std::string neoPixelConfigError;
+    const bool neoPixelConfigValid = PBValidateLightConfigFile(
+        "src/user/neopixels.json", g_NeoPixelConfigBytes, g_NeoPixelConfigSize,
+        g_NeoPixelConfigPresent, neoPixelConfigError);
+    if (!neoPixelConfigValid) {
+        pbeSendConsole("RasPin: ERROR: " + neoPixelConfigError);
+        m_PassSelfTest = false;
+    }
+
     // Scan I2C bus first to discover which chips are present and assign chip objects
     #ifdef ENABLE_PINBALL_HARDWARE
     wiringPiSetupPinType(WPI_PIN_BCM);
@@ -3154,6 +3212,20 @@ bool PBEngine::pbeSetupIO()
             if (!neoDetail.empty()) neoDetail += ", ";
             unsigned int ledCount = (idx < (int)numNeoPixelSizes) ? g_NeoPixelSize[idx] : 0;
             neoDetail += "String " + std::to_string(idx) + ": " + std::to_string(ledCount) + " LEDs";
+            if (neoPixelConfigValid && idx >= 0 && idx < static_cast<int>(numNeoPixelSizes)) {
+                if (g_NeoPixelDefaultLength[idx])
+                    pbeSendConsole("RasPin: INFO: NeoPixel chain " + std::to_string(idx) +
+                                   " uses default length " + std::to_string(ledCount));
+                for (unsigned int pixel = 0; pixel < ledCount; ++pixel) {
+                    const PBNeoPixelDefinition& def = g_NeoPixelDefinitions[idx][pixel];
+                    if (def.defaultId || def.defaultName) {
+                        pbeSendConsole("RasPin: INFO: NeoPixel chain " + std::to_string(idx) +
+                            " pixel " + std::to_string(pixel) + " uses default " +
+                            (def.defaultId && def.defaultName ? "ID and name" :
+                             def.defaultId ? "ID" : "name"));
+                    }
+                }
+            }
         }
         g_PBEngine.pbeSendConsole("RasPin: NeoPixel Strings: " + std::to_string(numNeoPixelStrings) +
             (neoDetail.empty() ? "" : " (" + neoDetail + ")"));
@@ -3284,10 +3356,8 @@ bool PBEngine::pbeSetupIO()
         else if (g_outputDef[i].boardType == PB_LED) {
             // Configure the LED on the appropriate LED chip
             if (g_outputDef[i].boardIndex < g_PBEngine.m_numLEDChips) {
-                if (g_outputDef[i].lastState == PB_ON)
-                    g_PBEngine.m_LEDChip[g_outputDef[i].boardIndex].StageLEDControl(true, g_outputDef[i].pin, LEDOn);  // Initialize to ON
-                else
-                g_PBEngine.m_LEDChip[g_outputDef[i].boardIndex].StageLEDControl(false, g_outputDef[i].pin, LEDOff);  // Initialize to OFF
+                g_PBEngine.m_LEDChip[g_outputDef[i].boardIndex].StageLEDControl(
+                    false, g_outputDef[i].pin, g_outputDef[i].lastState == PB_ON ? LEDOn : LEDOff);
             } else {
                 g_PBEngine.pbeSendConsole("RasPin: ERROR: Output " + g_outputDef[i].outputName + 
                     " references LED board " + std::to_string(g_outputDef[i].boardIndex) + 
@@ -3298,18 +3368,24 @@ bool PBEngine::pbeSetupIO()
         else if (g_outputDef[i].boardType == PB_NEOPIXEL) {
             // Initialize NeoPixel driver if not already created for this boardIndex
             int boardIndex = g_outputDef[i].boardIndex;
+            if (!neoPixelConfigValid) continue;
+            if (boardIndex < 0 || static_cast<unsigned int>(boardIndex) >=
+                    sizeof(g_NeoPixelSize) / sizeof(g_NeoPixelSize[0])) {
+                pbeSendConsole("RasPin: ERROR: NeoPixel output " + g_outputDef[i].outputName +
+                               " references an unsupported chain " + std::to_string(boardIndex));
+                m_PassSelfTest = false;
+                continue;
+            }
             if (g_PBEngine.m_NeoPixelDriverMap.find(boardIndex) == g_PBEngine.m_NeoPixelDriverMap.end()) {
                 // Create NeoPixel driver with index and SPI buffer - it will look up pin and LED count automatically
                 g_PBEngine.m_NeoPixelDriverMap.emplace(std::piecewise_construct,
                     std::forward_as_tuple(boardIndex),
                     std::forward_as_tuple(boardIndex, g_NeoPixelSPIBufferArray[boardIndex]));
                 
-                #ifdef ENABLE_PINBALL_HARDWARE
                 // Initialize GPIO for this NeoPixel driver
                 g_PBEngine.m_NeoPixelDriverMap.at(boardIndex).InitializeGPIO();
                 // Stage initial black (off) state for all LEDs
                 g_PBEngine.m_NeoPixelDriverMap.at(boardIndex).StageNeoPixelAll(0, 0, 0);  
-                #endif
             }
         }
     }
@@ -3424,9 +3500,36 @@ void PBEngine::SendRGBMsg(unsigned int redId, unsigned int greenId, unsigned int
     SendOutputMsg(PB_OMSG_LED, blueId, blueState, usePulse, options);
 }
 
+void PBEngine::SendLightMsg(unsigned int chainOutputId, unsigned int lightId, uint32_t argb) {
+    stOutputOptions options{};
+    options.lightId = lightId;
+    options.lightMain = argb;
+    SendOutputMsg(PB_OMSG_LIGHT_SET, chainOutputId, PB_ON, false, &options);
+}
+
+void PBEngine::SendOutputLightMsg(unsigned int outputId, uint32_t argb) {
+    SendLightMsg(outputId, PB_OUTPUT_LIGHT, argb);
+}
+
+void PBEngine::SendLightBlinkMsg(unsigned int chainOutputId, unsigned int lightId,
+                                 uint32_t mainArgb, uint32_t alternateArgb,
+                                 unsigned int mainMs, unsigned int alternateMs) {
+    stOutputOptions options{};
+    options.lightId = lightId;
+    options.lightMain = mainArgb;
+    options.lightAlternate = alternateArgb;
+    options.onBlinkMS = mainMs;
+    options.offBlinkMS = alternateMs;
+    SendOutputMsg(PB_OMSG_LIGHT_BLINK, chainOutputId, PB_ON, false, &options);
+}
+
 void PBEngine::SendSeqMsg(const LEDSequence* sequence, const uint16_t* mask, PBSequenceLoopMode loopMode, PBPinState outputState)
 {
     if (outputState == PB_ON) {
+        if (!sequence || !mask) {
+            pbeSendConsole("RasPin: ERROR: LED sequence and mask are required");
+            return;
+        }
         // Set up sequence options
         stOutputOptions seqOptions;
         seqOptions.loopMode = loopMode;
@@ -3733,64 +3836,40 @@ void PBEngine::pbeEngineReload() {
     m_RestartMenu = true;
 }
 
-// Sandbox NeoPixel step function - advances the animation by one step
-void PBEngine::sandboxNeoPixelStep() {
-    // Get LED count for bounds checking
-    unsigned int numLEDs = 0;
-
-    if (m_NeoPixelDriverMap.find(0) != m_NeoPixelDriverMap.end()) {
-        numLEDs = m_NeoPixelDriverMap.at(0).GetNumLEDs();
+void PBEngine::pbeLightTestOriginal(unsigned int outputId) {
+    struct State {
+        int position = -1;
+        bool movingUp = true;
+        bool initialized = false;
+        unsigned long lastTick = 0;
+    };
+    static std::map<unsigned int, State> states;
+    State& state = states[outputId];
+    const unsigned long tick = GetTickCountGfx();
+    if (state.initialized && tick - state.lastTick < 100) return;
+    state.initialized = true;
+    state.lastTick = tick;
+    const unsigned int board = g_outputDef[outputId].boardIndex;
+    const auto driver = m_NeoPixelDriverMap.find(static_cast<int>(board));
+    if (driver == m_NeoPixelDriverMap.end()) return;
+    const int count = static_cast<int>(driver->second.GetNumLEDs());
+    if (count == 0) return;
+    if (state.movingUp) {
+        if (++state.position >= count - 1) {
+            state.position = count - 1;
+            state.movingUp = false;
+        }
+    } else if (--state.position <= 0) {
+        state.position = 0;
+        state.movingUp = true;
     }
-    
-    // Clear previous pixels to dark blue (0-based indexing with bounds checking)
-    // When moving forward, clear pixels behind. When moving backward, clear pixels ahead.
-    if (numLEDs > 0) {
-        int clearPos = m_sandboxNeoPixelPosition;
-        
-        // Clear the 3-pixel trail
-        if (clearPos - 1 >= 0 && clearPos - 1 < (int)numLEDs) {
-            SendNeoPixelSingleMsg(IDO_NEOPIXEL0, clearPos - 1, PB_LEDBLUE, 32);
-        }
-        if (clearPos >= 0 && clearPos < (int)numLEDs) {
-            SendNeoPixelSingleMsg(IDO_NEOPIXEL0, clearPos, PB_LEDBLUE, 32);
-        }
-        if (clearPos + 1 >= 0 && clearPos + 1 < (int)numLEDs) {
-            SendNeoPixelSingleMsg(IDO_NEOPIXEL0, clearPos + 1, PB_LEDBLUE, 32);
-        }
+    SendNeoPixelAllMsg(outputId, PB_LEDBLUE, 32);
+    for (int offset = -1; offset <= 1; ++offset) {
+        const int position = state.position + offset;
+        if (position >= 0 && position < count)
+            SendNeoPixelSingleMsg(outputId, static_cast<unsigned int>(position),
+                                  offset == 0 ? PB_LEDRED : PB_LEDPURPLE, 255);
     }
-
-    // Update the positon for the next rendering
-    if (m_sandboxNeoPixelMovingUp) {
-        m_sandboxNeoPixelPosition++;
-        if (m_sandboxNeoPixelPosition >= m_sandboxNeoPixelMaxPosition) {
-            m_sandboxNeoPixelMovingUp = false;
-            m_sandboxNeoPixelPosition = m_sandboxNeoPixelMaxPosition;  // Clamp to max
-        }
-    } else {
-        m_sandboxNeoPixelPosition--;
-        if (m_sandboxNeoPixelPosition <= 0) {
-            m_sandboxNeoPixelMovingUp = true;
-            m_sandboxNeoPixelPosition = 0;  // Clamp to min
-        }
-    }
-    
-    // Set current pixels (position is the 0-based LED index for the center red pixel)
-    if (numLEDs > 0) {
-        int idx1 = m_sandboxNeoPixelPosition - 1;  // Left purple
-        int idx2 = m_sandboxNeoPixelPosition;       // Center red
-        int idx3 = m_sandboxNeoPixelPosition + 1;   // Right purple
-        
-        if (idx1 >= 0 && idx1 < (int)numLEDs) {
-            SendNeoPixelSingleMsg(IDO_NEOPIXEL0, idx1, PB_LEDPURPLE, 255);  // Purple
-        }
-        if (idx2 >= 0 && idx2 < (int)numLEDs) {
-            SendNeoPixelSingleMsg(IDO_NEOPIXEL0, idx2, PB_LEDRED, 255);     // Red
-        }
-        if (idx3 >= 0 && idx3 < (int)numLEDs) {
-            SendNeoPixelSingleMsg(IDO_NEOPIXEL0, idx3, PB_LEDPURPLE, 255);  // Purple
-        }
-    }
-    
 }
 
 // NeoPixel Gradual Fade - All pixels fade from start color to end color over time

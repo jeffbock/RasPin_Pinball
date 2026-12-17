@@ -396,7 +396,7 @@ bool PBProcessOutput() {
     // Control I/O expander chips
     // Control LED driver chips
     // Manage pulse outputs
-    // Handle LED sequences
+    // Update shared GPIO, TLC, and NeoPixel light state and sequences
     return true;
 }
 

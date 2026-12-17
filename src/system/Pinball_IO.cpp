@@ -14,6 +14,7 @@
 #include <cstring>  // For memset in SPI buffer operations
 #include <fstream>  // For JSON file loading
 #include <map>      // For autoOutput name resolution
+#include <set>
 #include "3rdparty/json.hpp"
 
 #ifdef ENABLE_PINBALL_HARDWARE
@@ -39,6 +40,7 @@ extern PBEngine g_PBEngine;
 static bool SetOutputDef(int index, const char* name, PBOutputMsg msg, unsigned int pin, 
                          PBBoardType boardType, unsigned int boardIndex, PBPinState lastState,
                          unsigned int onTimeMS, unsigned int offTimeMS, unsigned int neoPixelIndex,
+                         bool isLight, PBLightType lightType, bool rgbMember,
                          bool* initialized, bool& hasErrors) {
     // Bounds check
     if (index < 0 || index >= NUM_OUTPUTS) {
@@ -67,6 +69,9 @@ static bool SetOutputDef(int index, const char* name, PBOutputMsg msg, unsigned 
     g_outputDef[index].onTimeMS = onTimeMS;
     g_outputDef[index].offTimeMS = offTimeMS;
     g_outputDef[index].neoPixelIndex = neoPixelIndex;
+    g_outputDef[index].isLight = isLight;
+    g_outputDef[index].lightType = lightType;
+    g_outputDef[index].rgbMember = rgbMember;
     
     initialized[index] = true;
     return true;
@@ -187,6 +192,66 @@ static nlohmann::json LoadIODefinitionsJSON() {
     return nlohmann::json();
 }
 
+static bool ValidateLedLightConfig(const nlohmann::json& outputs) {
+    std::vector<const nlohmann::json*> leds;
+    std::set<std::pair<unsigned int, unsigned int>> pins;
+    for (const auto& output : outputs) {
+        const std::string id = output.value("id", "<unknown>");
+        const std::string board = output.value("board", "");
+        if (output.contains("color") &&
+            (!output["color"].is_string() || board != "LED" ||
+             (output["color"] != "white" && output["color"] != "red" &&
+              output["color"] != "green" && output["color"] != "blue"))) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Output '" + id + "': invalid LED color");
+            return false;
+        }
+        if (output.contains("rgbGroup") &&
+            (!output["rgbGroup"].is_boolean() || board != "LED")) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Output '" + id + "': invalid RGB group flag");
+            return false;
+        }
+        if (board != "LED") continue;
+        if (!output.contains("pin") || !output["pin"].is_number_unsigned() ||
+            output["pin"].get<uint64_t>() >= 16 ||
+            !output.contains("boardIdx") || !output["boardIdx"].is_number_unsigned() ||
+            output["boardIdx"].get<uint64_t>() >= MAX_LED_CHIPS) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Output '" + id + "': invalid LED board or pin");
+            return false;
+        }
+        if (!pins.emplace(output["boardIdx"].get<unsigned int>(), output["pin"].get<unsigned int>()).second) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Output '" + id + "': duplicate LED board/pin");
+            return false;
+        }
+        leds.push_back(&output);
+    }
+    for (std::size_t index = 0; index < leds.size();) {
+        if (!leds[index]->value("rgbGroup", false)) {
+            ++index;
+            continue;
+        }
+        std::set<std::string> colors;
+        std::set<unsigned int> groupPins;
+        const unsigned int board = (*leds[index])["boardIdx"].get<unsigned int>();
+        bool valid = index + 3 <= leds.size();
+        for (std::size_t offset = 0; valid && offset < 3; ++offset) {
+            const auto& member = *leds[index + offset];
+            valid = member.value("rgbGroup", false) &&
+                    member["boardIdx"].get<unsigned int>() == board;
+            colors.insert(member.value("color", "white"));
+            groupPins.insert(member["pin"].get<unsigned int>());
+        }
+        valid = valid && colors == std::set<std::string>{"red", "green", "blue"} &&
+                groupPins.size() == 3 && *groupPins.rbegin() - *groupPins.begin() == 2;
+        if (!valid) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Output '" + leds[index]->value("id", "<unknown>") +
+                                     "': invalid RGB group");
+            return false;
+        }
+        index += 3;
+    }
+    return true;
+}
+
 // Initialize output definitions array
 // Loads output definitions from io_definitions.json
 // Each output is initialized using its idx field as the array index
@@ -200,12 +265,46 @@ void InitializeOutputDefs() {
         g_PBEngine.pbeSendConsole("RasPin: ERROR: No outputs found in io_definitions.json");
         return;
     }
+    if (!j["outputs"].is_array() || !ValidateLedLightConfig(j["outputs"])) {
+        g_PBEngine.m_PassSelfTest = false;
+        for (auto& output : g_outputDef) output.boardType = PB_NOBOARD;
+        return;
+    }
 
     int idx = 0;
     for (const auto& o : j["outputs"]) {
         std::string bStr     = o["board"].get<std::string>();
+        if (o.contains("light") && !o["light"].is_boolean()) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Output '" + o["id"].get<std::string>() +
+                                      "': 'light' must be a boolean");
+            hasErrors = true;
+            g_PBEngine.m_PassSelfTest = false;
+            if (idx < NUM_OUTPUTS) g_outputDef[idx].boardType = PB_NOBOARD;
+            idx++;
+            continue;
+        }
+        bool gpioLight = o.value("light", false);
+        if (gpioLight && bStr != "RASPI") {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Output '" + o["id"].get<std::string>() +
+                                      "': only RASPI outputs may opt in as GPIO lights");
+            hasErrors = true;
+            g_PBEngine.m_PassSelfTest = false;
+            if (idx < NUM_OUTPUTS) g_outputDef[idx].boardType = PB_NOBOARD;
+            idx++;
+            continue;
+        }
         unsigned int pin     = o["pin"].get<unsigned int>();
         unsigned int bIdx    = o["boardIdx"].get<unsigned int>();
+        PBLightType lightType = PBLightType::White;
+        if (bStr == "LED") {
+            const std::string color = o.value("color", "white");
+            if (!o.contains("color"))
+                g_PBEngine.pbeSendConsole("RasPin: INFO: Output '" + o["id"].get<std::string>() +
+                                          "' uses default LED color white");
+            if (color == "red") lightType = PBLightType::Red;
+            else if (color == "green") lightType = PBLightType::Green;
+            else if (color == "blue") lightType = PBLightType::Blue;
+        }
         std::string fullName = BuildPinPrefix(bStr, bIdx, pin) + " " + o["name"].get<std::string>();
         SetOutputDef(idx,
                      fullName.c_str(),
@@ -217,6 +316,8 @@ void InitializeOutputDefs() {
                      o["onMs"].get<unsigned int>(),
                      o["offMs"].get<unsigned int>(),
                      o["neo"].get<unsigned int>(),
+                     gpioLight || bStr == "LED" || bStr == "NEOPIXEL",
+                     lightType, o.value("rgbGroup", false),
                      initialized, hasErrors);
         idx++;
     }
@@ -442,11 +543,8 @@ void LEDDriver::StageLEDControl(bool setAll, unsigned int LEDIndex, LEDState sta
         // Set all LEDs to the same state    // Each register controls 4 LEDs (2 bits per LED)
         uint8_t regValue = (controlValue << 6) | (controlValue << 4) | (controlValue << 2) | controlValue;
         for (int i = 0; i < 4; i++) {
-            // Only stage if the value differs from what was last sent to hardware
-            if (m_currentControl[i] != regValue) {
-                m_ledControl[i] = regValue;
-                m_ledOutStaged[i] = true;  // Mark this LEDOUT register as staged
-            }
+            m_ledControl[i] = regValue;
+            m_ledOutStaged[i] = m_currentControl[i] != regValue;
         }
     } else {
         // Set specific LED
@@ -462,21 +560,15 @@ void LEDDriver::StageLEDControl(bool setAll, unsigned int LEDIndex, LEDState sta
             // Always update m_ledControl to keep it in sync with intended state
             m_ledControl[regIndex] = newRegValue;
             
-            // Only set the staged flag if the value differs from what was last sent to hardware
-            if (m_currentControl[regIndex] != newRegValue) {
-                m_ledOutStaged[regIndex] = true;  // Mark this LEDOUT register as staged
-            }
+            m_ledOutStaged[regIndex] = m_currentControl[regIndex] != newRegValue;
         }
     }
 }
 
 void LEDDriver::StageLEDControl(unsigned int registerIndex, uint8_t value) {
     if (registerIndex < 4) {
-        // Only stage if the value differs from what was last sent to hardware
-        if (m_currentControl[registerIndex] != value) {
-            m_ledControl[registerIndex] = value;
-            m_ledOutStaged[registerIndex] = true;
-        }
+        m_ledControl[registerIndex] = value;
+        m_ledOutStaged[registerIndex] = m_currentControl[registerIndex] != value;
     }
 }
 
@@ -485,6 +577,7 @@ void LEDDriver::SyncStagedWithHardware(unsigned int registerIndex) {
     // This ensures subsequent staging operations build upon the correct baseline
     if (registerIndex < 4) {
         m_ledControl[registerIndex] = m_currentControl[registerIndex];
+        m_ledOutStaged[registerIndex] = false;
     }
 }
 
@@ -492,40 +585,35 @@ void LEDDriver::StageLEDBrightness(bool setAll, unsigned int LEDIndex, uint8_t b
     if (setAll) {
         // Set all LEDs to the same brightness
         for (int i = 0; i < 16; i++) {
-            // Only stage if the brightness value differs from what was last sent to hardware
-            if (m_currentBrightness[i] != brightness) {
-                m_ledBrightness[i] = brightness;
-                m_pwmStaged[i] = true;  // Mark this PWM register as staged
-            }
+            m_ledBrightness[i] = brightness;
+            m_pwmStaged[i] = m_currentBrightness[i] != brightness;
         }
     } else {
         // Set specific LED brightness
         if (LEDIndex < 16) {
-            // Only stage if the brightness value differs from what was last sent to hardware
-            if (m_currentBrightness[LEDIndex] != brightness) {
-                m_ledBrightness[LEDIndex] = brightness;
-                m_pwmStaged[LEDIndex] = true;  // Mark this PWM register as staged
-            }
+            m_ledBrightness[LEDIndex] = brightness;
+            m_pwmStaged[LEDIndex] = m_currentBrightness[LEDIndex] != brightness;
         }
     }
 }
 
+bool LEDDriver::SendStagedLEDBrightness(unsigned int LEDIndex) {
+    if (LEDIndex >= 16) return false;
+    if (!m_pwmStaged[LEDIndex]) return true;
+#ifdef ENABLE_PINBALL_HARDWARE
+    if (m_i2cFd < 0 ||
+        wiringPiI2CWriteReg8(m_i2cFd, TLC59116_PWM0 + LEDIndex, m_ledBrightness[LEDIndex]) < 0)
+        return false;
+#endif
+    m_currentBrightness[LEDIndex] = m_ledBrightness[LEDIndex];
+    m_pwmStaged[LEDIndex] = false;
+    return true;
+}
+
 void LEDDriver::SendStagedLED() {
+    for (unsigned int i = 0; i < 16; ++i) SendStagedLEDBrightness(i);
 #ifdef ENABLE_PINBALL_HARDWARE
     if (m_i2cFd >= 0) {
-        // Send only staged PWM brightness values
-        for (int i = 0; i < 16; i++) {
-            if (m_pwmStaged[i]) {
-               int result = wiringPiI2CWriteReg8(m_i2cFd, TLC59116_PWM0 + i, m_ledBrightness[i]);
-                if (result >= 0) {
-                    // Success - update current state tracking and clear staged flag
-                    m_currentBrightness[i] = m_ledBrightness[i];
-                    m_pwmStaged[i] = false;
-                } 
-                // On failure, keep staged flag set so value will be retried on next call
-            }
-        }
-        
         // Send only staged LEDOUT control values
         for (int i = 0; i < 4; i++) {
             if (m_ledOutStaged[i]) {
@@ -542,13 +630,6 @@ void LEDDriver::SendStagedLED() {
 #endif
 #ifndef ENABLE_PINBALL_HARDWARE
     // Simulator mode - update tracking and clear flags without hardware writes
-        for (int i = 0; i < 16; i++) {
-            if (m_pwmStaged[i]) {
-                m_currentBrightness[i] = m_ledBrightness[i];
-                m_pwmStaged[i] = false;
-            }
-        }
-
         for (int i = 0; i < 4; i++) {
             if (m_ledOutStaged[i]) {
                 m_currentControl[i] = m_ledControl[i];
@@ -973,8 +1054,9 @@ uint8_t AmpDriver::PercentToRegisterValue(uint8_t percent) const {
 // NeoPixelDriver Class Implementation for SK6812 RGB LED Strips
 //==============================================================================
 
-NeoPixelDriver::NeoPixelDriver(unsigned int driverIndex, unsigned char* spiBuffer) 
-    : m_driverIndex(driverIndex), m_outputPin(0), m_numLEDs(0), m_nodes(nullptr), m_hasChanges(false), m_gpioInitialized(false), m_spiBuffer(spiBuffer) {
+NeoPixelDriver::NeoPixelDriver(unsigned int driverIndex, unsigned char* spiBuffer)
+    : m_driverIndex(driverIndex), m_outputPin(0), m_numLEDs(0), m_nodes(nullptr), m_hasChanges(false),
+      m_dirtyCount(0), m_gpioInitialized(false), m_transmissionFailed(false), m_spiBuffer(spiBuffer) {
     
     // Get the number of LEDs from g_NeoPixelSize array
     if (driverIndex < sizeof(g_NeoPixelSize) / sizeof(g_NeoPixelSize[0])) {
@@ -1033,6 +1115,7 @@ NeoPixelDriver::NeoPixelDriver(unsigned int driverIndex, unsigned char* spiBuffe
         m_nodes[i].currentGreen = 0;
         m_nodes[i].currentBlue = 0;
         m_nodes[i].currentBrightness = 255;
+        m_nodes[i].dirty = false;
     }
 
     // Note: GPIO initialization is deferred to InitializeGPIO() method
@@ -1148,18 +1231,17 @@ void NeoPixelDriver::StageNeoPixel(unsigned int ledIndex, uint8_t red, uint8_t g
         // Cap brightness at maximum
         brightness = CapBrightness(brightness);
         
-        // Store the RGB values and brightness
-        // Only mark as changed if values actually differ from current hardware
-        if (m_nodes[ledIndex].currentRed != red ||
-            m_nodes[ledIndex].currentGreen != green ||
-            m_nodes[ledIndex].currentBlue != blue ||
-            m_nodes[ledIndex].currentBrightness != brightness) {
-            m_nodes[ledIndex].stagedRed = red;
-            m_nodes[ledIndex].stagedGreen = green;
-            m_nodes[ledIndex].stagedBlue = blue;
-            m_nodes[ledIndex].stagedBrightness = brightness;
-            m_hasChanges = true;
-        }
+        stNeoPixelNode& node = m_nodes[ledIndex];
+        const bool changed = node.currentRed != red || node.currentGreen != green ||
+                             node.currentBlue != blue || node.currentBrightness != brightness;
+        if (changed && !node.dirty) ++m_dirtyCount;
+        else if (!changed && node.dirty) --m_dirtyCount;
+        node.stagedRed = red;
+        node.stagedGreen = green;
+        node.stagedBlue = blue;
+        node.stagedBrightness = brightness;
+        node.dirty = changed;
+        m_hasChanges = m_dirtyCount != 0;
     }
 }
 
@@ -1190,22 +1272,8 @@ void NeoPixelDriver::StageNeoPixelAll(uint8_t red, uint8_t green, uint8_t blue) 
 }
 
 void NeoPixelDriver::StageNeoPixelAll(uint8_t red, uint8_t green, uint8_t blue, uint8_t brightness) {
-    // Cap brightness at maximum
-    brightness = CapBrightness(brightness);
-    
-    // Directly update the staged array for efficiency
     for (unsigned int i = 0; i < m_numLEDs; i++) {
-        // Check if value differs from current hardware
-        if (m_nodes[i].currentRed != red || 
-            m_nodes[i].currentGreen != green || 
-            m_nodes[i].currentBlue != blue ||
-            m_nodes[i].currentBrightness != brightness) {
-            m_nodes[i].stagedRed = red;
-            m_nodes[i].stagedGreen = green;
-            m_nodes[i].stagedBlue = blue;
-            m_nodes[i].stagedBrightness = brightness;
-            m_hasChanges = true;
-        }
+        StageNeoPixel(i, red, green, blue, brightness);
     }
 }
 
@@ -1255,9 +1323,13 @@ void NeoPixelDriver::SendStagedNeoPixels() {
     if (!m_gpioInitialized) {
         return;
     }
+    if (m_timingMethod == NEOPIXEL_TIMING_DISABLED) {
+        return;
+    }
 
     
     #ifdef ENABLE_PINBALL_HARDWARE
+    m_transmissionFailed = false;
     #if NEOPIXEL_USE_RT_PRIORITY
     // Temporarily elevate to real-time priority for deterministic timing
     // Requires sudo privileges: sudo ./Pinball
@@ -1301,6 +1373,7 @@ void NeoPixelDriver::SendStagedNeoPixels() {
     // Restore original scheduling policy
     pthread_setschedparam(pthread_self(), oldPolicy, &oldParam);
     #endif
+    if (m_transmissionFailed) return;
     #endif // ENABLE_PINBALL_HARDWARE
 
     // Update current values to match staged values
@@ -1309,10 +1382,12 @@ void NeoPixelDriver::SendStagedNeoPixels() {
         m_nodes[i].currentGreen = m_nodes[i].stagedGreen;
         m_nodes[i].currentBlue = m_nodes[i].stagedBlue;
         m_nodes[i].currentBrightness = m_nodes[i].stagedBrightness;
+        m_nodes[i].dirty = false;
     }
     
     // Clear the changes flag
     m_hasChanges = false;
+    m_dirtyCount = 0;
 
 #ifndef ENABLE_PINBALL_HARDWARE
     // Simulator mode - just update tracking
@@ -1322,6 +1397,10 @@ void NeoPixelDriver::SendStagedNeoPixels() {
 
 bool NeoPixelDriver::HasStagedChanges() const {
     return m_hasChanges;
+}
+
+bool NeoPixelDriver::IsPixelStaged(unsigned int ledIndex) const {
+    return ledIndex < m_numLEDs && m_nodes[ledIndex].dirty;
 }
 
 void NeoPixelDriver::SetTimingMethod(NeoPixelTimingMethod method) {
@@ -1633,6 +1712,7 @@ void NeoPixelDriver::SendByteSPI(uint8_t byte) {
     if (m_spiFd < 0) {
         InitializeSPI();
         if (m_spiFd < 0) {
+            m_transmissionFailed = true;
             return;  // SPI initialization failed
         }
     }
@@ -1658,7 +1738,9 @@ void NeoPixelDriver::SendByteSPI(uint8_t byte) {
     }
     
     // Send the data via SPI
-    wiringPiSPIDataRW(m_spiChannel, spiData, 4);
+    if (wiringPiSPIDataRW(m_spiChannel, spiData, 4) != 4) {
+        m_transmissionFailed = true;
+    }
 #endif
 }
 
@@ -1677,6 +1759,7 @@ void NeoPixelDriver::SendAllPixelsSPI() {
     if (m_spiFd < 0) {
         InitializeSPI();
         if (m_spiFd < 0) {
+            m_transmissionFailed = true;
             return;  // SPI initialization failed
         }
     }
@@ -1688,6 +1771,7 @@ void NeoPixelDriver::SendAllPixelsSPI() {
     // Use pre-allocated SPI buffer (passed during construction)
     // Clear the buffer
     if (m_spiBuffer == nullptr) {
+        m_transmissionFailed = true;
         return;  // No buffer available
     }
     memset(m_spiBuffer, 0, bufferSize);
@@ -1729,7 +1813,9 @@ void NeoPixelDriver::SendAllPixelsSPI() {
     }
     
     // Send the entire buffer in one SPI transaction
-    wiringPiSPIDataRW(m_spiChannel, m_spiBuffer, bufferSize);
+    if (wiringPiSPIDataRW(m_spiChannel, m_spiBuffer, bufferSize) != static_cast<int>(bufferSize)) {
+        m_transmissionFailed = true;
+    }
 #endif
 }
 
@@ -1743,11 +1829,16 @@ void NeoPixelDriver::SendReset() {
     
     switch (m_timingMethod) {
         case NEOPIXEL_TIMING_SPI:
+        case NEOPIXEL_TIMING_SPI_BURST:
             // For SPI mode, send enough zero bytes to create >80us low period
             // At 3.333MHz SPI, each byte takes ~2.4us, so send 34 bytes = ~81.6us
             if (m_spiFd >= 0) {
                 unsigned char resetData[34] = {0};  // 34 bytes of zeros
-                write(m_spiFd, resetData, sizeof(resetData));
+                if (write(m_spiFd, resetData, sizeof(resetData)) != sizeof(resetData)) {
+                    m_transmissionFailed = true;
+                }
+            } else {
+                m_transmissionFailed = true;
             }
             break;
             

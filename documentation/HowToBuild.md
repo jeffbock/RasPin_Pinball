@@ -11,6 +11,8 @@ While using VS Code, by hitting Ctrl-Shift-P, you can bring up the Task Commands
 - Windows / Rasberry Pi:  FontGen Build - Builds FontGen.cpp, a utility program takes a truetype font, and generate the files needed to use that font in the RasPin.
 - Windows / Rasberry Pi:  Single file build - used for testing single files
 
+Full VS Code and CMake builds run the I/O, NeoPixel, and light-animation generators before compilation. Edit `src/user/io_definitions.json`, optional `src/user/neopixels.json`, and `src/user/light_animations.json` as needed, then rebuild. Configuration errors stop generation; deployed configuration must match the generated headers. See [LED Control API](LED_Control_API.md).
+
 PiOS uses OGL ES 3.1, so this will be the target for the builds and the main display output of the app will be a full-screen OGL ES rendering surface.
 
 The VS code configuration files (eg: tasks.json, launch.json, settings.json, c_cpp_properties.json) are automatically set up correctly depending on your current OS, and per instructions below.

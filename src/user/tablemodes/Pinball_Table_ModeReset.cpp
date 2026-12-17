@@ -87,7 +87,7 @@ void PBEngine::pbeUpdateStateReset(stInputMessage inputMessage){
             pbeTableReload();
             
             m_mainState = PB_STARTMENU; // Return to main menu in Pinball_Engine
-            m_tableState = PBTableState::PBTBL_START; // Reset table state
+            pbeSetTableState(PBTableState::PBTBL_START);
             m_tableSubScreenState = static_cast<int>(PBTBLStartScreenState::START_START);
             
             // Clear screen queue (will be repopulated when start menu state processes)
@@ -106,7 +106,7 @@ void PBEngine::pbeUpdateStateReset(stInputMessage inputMessage){
                  inputMessage.inputId == IDI_RFLIP) {
             // Any other button pressed - cancel reset and return to previous state
             m_ResetButtonPressed = false;
-            m_tableState = m_StateBeforeReset;
+            pbeSetTableState(m_StateBeforeReset);
             if (inputMessage.inputId != IDI_LFLIP && inputMessage.inputId != IDI_RFLIP) {
                 // Placeholder: reset cancelled effect.
                 m_soundSystem.pbsPlayEffect(SOUNDBEEP);

@@ -11,7 +11,10 @@
     "state":    "Initial pin state. Values: ON | OFF | BLINK | BRIGHTNESS",
     "onMs":     "On-time in milliseconds for timed outputs (0 = no timing).",
     "offMs":    "Off-time in milliseconds for timed outputs (0 = no timing).",
-    "neo":      "NeoPixel index within the LED chain (for single-pixel operations, 0 if not applicable)."
+    "neo":      "NeoPixel index within the LED chain (for single-pixel operations, 0 if not applicable).",
+    "light":    "Optional boolean: explicitly identify a RASPI GPIO output as a binary LED. I/O expander outputs cannot be lights.",
+    "color":    "Optional LED channel: white (default), red, green, or blue.",
+    "rgbGroup": "Optional LED boolean: mark three consecutive LED definitions as one RGB light; pins must be adjacent on one board and contain one channel of each color."
   },
   "_input_fields": {
     "id":        "Unique identifier, must start with IDI_. Used as the #define name in generated header.",
@@ -31,7 +34,7 @@
   }
 },
 "outputs":[
-  {"id":"IDO_STARTLED","name":"Start LED","msg":"GENERIC_IO","pin":23,"board":"RASPI","boardIdx":0,"state":"ON","onMs":0,"offMs":0,"neo":0},
+  {"id":"IDO_STARTLED","name":"Start LED","msg":"GENERIC_IO","pin":23,"board":"RASPI","boardIdx":0,"state":"ON","onMs":0,"offMs":0,"neo":0,"light":true},
   {"id":"IDO_RSLING","name":"RSling","msg":"GENERIC_IO","pin":0,"board":"IO","boardIdx":0,"state":"OFF","onMs":250,"offMs":250,"neo":0},
   {"id":"IDO_LSLING","name":"LSling","msg":"GENERIC_IO","pin":1,"board":"IO","boardIdx":0,"state":"OFF","onMs":250,"offMs":250,"neo":0},
   {"id":"IDO_LFLIP","name":"LFlipper","msg":"GENERIC_IO","pin":2,"board":"IO","boardIdx":0,"state":"OFF","onMs":100,"offMs":100,"neo":0},

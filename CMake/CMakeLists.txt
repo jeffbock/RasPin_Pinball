@@ -21,8 +21,10 @@ set(SRC  ${ROOT}/src)
 add_custom_target(prebuild
     COMMAND python3 ${ROOT}/scripts/update_version.py
     COMMAND python3 ${ROOT}/scripts/generate_io_header.py
+    COMMAND python3 ${ROOT}/scripts/generate_neopixel_header.py
+    COMMAND python3 ${ROOT}/scripts/generate_light_animations.py
     WORKING_DIRECTORY ${ROOT}
-    COMMENT "Updating version and generating IO header..."
+    COMMENT "Updating version and generating IO and lighting headers..."
 )
 
 # --- Source files -------------------------------------------------------------
@@ -37,6 +39,7 @@ set(PINBALL_SOURCES
     ${SRC}/system/PBLinuxRender.cpp
     ${SRC}/system/PBDebounce.cpp
     ${SRC}/system/Pinball_IO.cpp
+    ${SRC}/system/PBLighting.cpp
     ${SRC}/system/Pinball_Table.cpp
     ${SRC}/system/PBSound.cpp
     ${SRC}/system/PBVideo.cpp

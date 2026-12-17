@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Generate NeoPixel IDs and chain metadata from optional JSON configuration."""
+
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_LENGTHS = (30, 1)
+MAX_PIXELS = 100
+IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+CPP_KEYWORDS = set("""
+alignas alignof and and_eq asm auto bitand bitor bool break case catch char
+char16_t char32_t class compl concept const consteval constexpr constinit
+const_cast continue co_await co_return co_yield decltype default delete do
+double dynamic_cast else enum explicit export extern false float for friend
+goto if inline int long mutable namespace new noexcept not not_eq nullptr
+operator or or_eq private protected public register reinterpret_cast requires
+return short signed sizeof static static_assert static_cast struct switch
+template this thread_local throw true try typedef typeid typename union
+unsigned using virtual void volatile wchar_t while xor xor_eq
+""".split())
+
+
+class ConfigurationError(ValueError):
+    pass
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ConfigurationError(f"duplicate JSON field {key!r}")
+        result[key] = value
+    return result
+
+
+def cpp_string(value):
+    parts = ['"']
+    for byte in value.encode("utf-8"):
+        if byte == 34:
+            parts.append('\\"')
+        elif byte == 92:
+            parts.append("\\\\")
+        elif 32 <= byte <= 126:
+            parts.append(chr(byte))
+        else:
+            parts.append(f"\\{byte:03o}")
+    parts.append('"')
+    return "".join(parts)
+
+
+def integer(value, description, minimum, maximum):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ConfigurationError(f"{description} must be an integer from {minimum} to {maximum}")
+    return value
+
+
+def normalize(data):
+    if not isinstance(data, dict) or set(data) - {"chains"}:
+        raise ConfigurationError("top level must be an object containing only 'chains'")
+    chains = data.get("chains", [])
+    if not isinstance(chains, list):
+        raise ConfigurationError("'chains' must be an array")
+    by_index = {}
+    for chain in chains:
+        if not isinstance(chain, dict) or set(chain) - {"index", "length", "pixels"}:
+            raise ConfigurationError("each chain must contain only index, length and pixels")
+        index = integer(chain.get("index"), "chain index", 0, len(DEFAULT_LENGTHS) - 1)
+        if index in by_index:
+            raise ConfigurationError(f"duplicate chain index {index}")
+        by_index[index] = chain
+
+    result = []
+    seen_symbols = set()
+    for index, default_length in enumerate(DEFAULT_LENGTHS):
+        chain = by_index.get(index, {})
+        length = integer(chain.get("length", default_length), f"chain {index} length", 1, MAX_PIXELS)
+        pixels = chain.get("pixels", [])
+        if not isinstance(pixels, list):
+            raise ConfigurationError(f"chain {index} pixels must be an array")
+        by_pixel = {}
+        for pixel in pixels:
+            if not isinstance(pixel, dict) or set(pixel) - {"index", "id", "name"}:
+                raise ConfigurationError(f"chain {index} pixel must contain only index, id and name")
+            position = integer(pixel.get("index"), f"chain {index} pixel index", 0, length - 1)
+            if position in by_pixel:
+                raise ConfigurationError(f"chain {index}: duplicate pixel {position}")
+            by_pixel[position] = pixel
+
+        entries = []
+        for position in range(length):
+            pixel = by_pixel.get(position, {})
+            default = f"NP{index + 1}_{position}"
+            symbol = pixel.get("id", default)
+            name = pixel.get("name", default)
+            if (not isinstance(symbol, str) or not IDENTIFIER.fullmatch(symbol)
+                    or symbol in CPP_KEYWORDS or symbol.startswith("__")
+                    or (len(symbol) > 1 and symbol[0] == "_" and symbol[1].isupper())
+                    or symbol.startswith(("IDI_", "IDO_"))
+                    or symbol in {"NUM_INPUTS", "NUM_OUTPUTS", "g_NeoPixelSize"}):
+                raise ConfigurationError(f"chain {index} pixel {position}: invalid id {symbol!r}")
+            if not isinstance(name, str) or not name or "\x00" in name:
+                raise ConfigurationError(f"chain {index} pixel {position}: name must be a nonempty string")
+            if symbol in seen_symbols:
+                raise ConfigurationError(f"chain {index} pixel {position}: duplicate id {symbol}")
+            seen_symbols.add(symbol)
+            entries.append((symbol, name, "id" not in pixel, "name" not in pixel))
+        result.append((length, "length" not in chain, entries))
+    return result
+
+
+def render(chains, source_bytes=None):
+    source_present = source_bytes is not None
+    source_bytes = source_bytes or b""
+    lines = [
+        "// Generated by scripts/generate_neopixel_header.py; do not edit.",
+        "#ifndef NEOPIXEL_DEFS_GENERATED_H",
+        "#define NEOPIXEL_DEFS_GENERATED_H",
+        "",
+        "struct PBNeoPixelDefinition {",
+        "    const char* id;",
+        "    const char* name;",
+        "    bool defaultId;",
+        "    bool defaultName;",
+        "};",
+        "",
+        "constexpr unsigned int g_NeoPixelSize[] = {" +
+        ", ".join(str(length) for length, _, _ in chains) + "};",
+        "constexpr bool g_NeoPixelDefaultLength[] = {" +
+        ", ".join(str(default).lower() for _, default, _ in chains) + "};",
+        f"constexpr bool g_NeoPixelConfigPresent = {str(source_present).lower()};",
+        f"constexpr unsigned int g_NeoPixelConfigSize = {len(source_bytes)};",
+        "constexpr unsigned char g_NeoPixelConfigBytes[] = {" +
+        ", ".join(str(byte) for byte in source_bytes or b"\0") + "};",
+    ]
+    for index, (_, _, pixels) in enumerate(chains):
+        lines.extend(["", f"constexpr PBNeoPixelDefinition g_NeoPixelDefinitions{index}[] = {{"])
+        for symbol, name, default_id, default_name in pixels:
+            lines.append(f"    {{{cpp_string(symbol)}, {cpp_string(name)}, "
+                         f"{str(default_id).lower()}, {str(default_name).lower()}}},")
+        lines.append("};")
+    lines.extend(["", "constexpr const PBNeoPixelDefinition* g_NeoPixelDefinitions[] = {",
+                  "    " + ", ".join(f"g_NeoPixelDefinitions{i}" for i in range(len(chains))),
+                  "};", ""])
+    for _, _, pixels in chains:
+        for position, (symbol, _, _, _) in enumerate(pixels):
+            lines.append(f"#define {symbol} {position}")
+    lines.extend(["", "#endif", ""])
+    return "\n".join(lines)
+
+
+def main():
+    if len(sys.argv) > 3:
+        print("Usage: generate_neopixel_header.py [config_path] [header_path]", file=sys.stderr)
+        return 2
+    config = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "src" / "user" / "neopixels.json"
+    output = Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / "src" / "system" / "neopixel_defs_generated.h"
+    try:
+        try:
+            source_bytes = config.read_bytes()
+            data = json.loads(source_bytes.decode("utf-8"), object_pairs_hook=unique_object)
+        except FileNotFoundError:
+            source_bytes = None
+            data = {}
+        content = render(normalize(data), source_bytes)
+        if not output.exists() or output.read_text(encoding="utf-8") != content:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(content, encoding="utf-8", newline="\n")
+        print(f"NeoPixel definitions generated: {output}")
+    except (OSError, UnicodeError, json.JSONDecodeError, ConfigurationError) as error:
+        print(f"ERROR: {config}: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

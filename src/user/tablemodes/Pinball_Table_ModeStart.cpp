@@ -294,7 +294,7 @@ bool PBEngine::pbeRenderGameStart(unsigned long currentTick, unsigned long lastT
                 // Check if door animations are complete and transition to main screen
                 if ((!gfxAnimateActive(m_PBTBLLeftDoorId)) && (!gfxAnimateActive(m_PBTBLRightDoorId))) {
                     // Transition to main screen and enable player 1 automatically
-                    m_tableState = PBTableState::PBTBL_MAIN;
+                    pbeSetTableState(PBTableState::PBTBL_MAIN);
                     m_tableSubScreenState = static_cast<int>(PBTBLMainScreenState::MAIN_NORMAL);
                     m_currentPlayer = 0;
                     m_playerStates[0].reset(m_saveFileData.ballsPerGame);

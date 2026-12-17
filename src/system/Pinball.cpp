@@ -25,13 +25,21 @@
 //    - IO and LED Messages support pulsing, which means a defined on/off time when until completed, other output requests are ignored (good for solenoids)
 //    - LED Message support On, Off, Automatic Blink and Automatic Brightness
 //    - LED system supports "sequences" which are pre-defined patterns of LED states and brightness that can be started and stopped by the engine
-//      - When sequences are active, LED messages are put in a defferred queue and processed when the sequence is stopped
+//      - Mode changes made during a sequence take effect when the sequence stops
 
 #include "Pinball.h"
+#include "PBLighting.h"
+#include "light_animations_generated.h"
 #include <string.h>
 #include <limits.h>
 #include <errno.h>
+#include <algorithm>
 #include <array>
+#include <map>
+#include <memory>
+#include <set>
+#include <tuple>
+#include <utility>
 
 #ifdef EXE_MODE_WINDOWS
 #include <direct.h>
@@ -56,6 +64,616 @@
 
  // Global pinball engine object
 PBEngine g_PBEngine;
+
+namespace {
+std::map<int, PBLightChain> g_neoPixelLightChains;
+std::set<int> g_neoPixelErrorsReported;
+std::vector<unsigned int> g_gpioLightOutputs;
+std::unique_ptr<PBLightChain> g_gpioLightChain;
+struct LedLightPin {
+    unsigned int board;
+    unsigned int pin;
+    int outputId;
+};
+std::vector<LedLightPin> g_ledLightPins;
+std::vector<bool> g_ledPending;
+std::vector<int> g_ledLegacyBrightness;
+std::vector<bool> g_ledBrightnessDeferredNotified;
+bool g_ledBrightnessErrorReported = false;
+std::size_t g_ledConfiguredCount = 0;
+std::unique_ptr<PBLightChain> g_ledLightChain;
+bool g_ledErrorReported = false;
+
+PBLightChain& LedLightChain() {
+    if (!g_ledLightChain || g_ledLightChain->Size() == 0) {
+        std::vector<PBLightState> lights;
+        g_ledLightPins.clear();
+        unsigned int groupPosition = 0;
+        const auto add = [&](unsigned int board, unsigned int pin, int outputId) {
+            PBLightState light;
+            light.type = PBLightType::White;
+            if (outputId >= 0) {
+                light.type = g_outputDef[outputId].lightType;
+                light.rgbMember = g_outputDef[outputId].rgbMember;
+                if (light.rgbMember) {
+                    light.rgbFirst = groupPosition % 3 == 0;
+                    ++groupPosition;
+                } else {
+                    groupPosition = 0;
+                }
+            }
+            light.deviceIndex = board;
+            light.pin = pin;
+            uint32_t value = 0;
+            if (board < static_cast<unsigned int>(g_PBEngine.m_numLEDChips) && pin < 16) {
+                LEDDriver& driver = g_PBEngine.m_LEDChip[board];
+                const LEDState state = driver.GetLEDStateFromVal(
+                    driver.ReadLEDControl(CurrentHW, static_cast<uint8_t>(pin / 4)), pin);
+                value = state == LEDOn ? 255 :
+                    (state == LEDDimming || state == LEDGroup
+                        ? driver.ReadLEDBrightness(CurrentHW, static_cast<uint8_t>(pin)) : 0);
+            }
+            light.currentValue = value;
+            light.currentKnown = true;
+            const uint32_t color = outputId >= 0
+                ? (g_outputDef[outputId].lastState == PB_ON ? 0xffffffffu : 0xff000000u)
+                : 0xff000000u | (value * 0x010101u);
+            light.nextValue = color;
+            light.currentModeValue = color;
+            lights.push_back(light);
+            g_ledLightPins.push_back({board, pin, outputId});
+        };
+        for (unsigned int i = 0; i < NUM_OUTPUTS; ++i) {
+            const stOutputDef& output = g_outputDef[i];
+            if (output.boardType == PB_LED)
+                add(output.boardIndex, output.pin, static_cast<int>(i));
+        }
+        g_ledConfiguredCount = lights.size();
+        for (int board = 0; board < g_PBEngine.m_numLEDChips; ++board) {
+            for (unsigned int pin = 0; pin < 16; ++pin) {
+                const auto found = std::find_if(g_ledLightPins.begin(), g_ledLightPins.end(),
+                    [board, pin](const LedLightPin& item) {
+                        return item.board == static_cast<unsigned int>(board) && item.pin == pin;
+                    });
+                if (found == g_ledLightPins.end()) add(static_cast<unsigned int>(board), pin, -1);
+            }
+        }
+        g_ledPending.assign(lights.size(), false);
+        g_ledLegacyBrightness.assign(lights.size(), -1);
+        g_ledBrightnessDeferredNotified.assign(lights.size(), false);
+        g_ledLightChain.reset(new PBLightChain(std::move(lights)));
+    }
+    return *g_ledLightChain;
+}
+
+void QueueLegacyLedBrightness(const stOutputMessage& message) {
+    PBLightChain& chain = LedLightChain();
+    const auto item = std::find_if(g_ledLightPins.begin(), g_ledLightPins.end(),
+        [&](const LedLightPin& pin) { return pin.outputId == static_cast<int>(message.outputId); });
+    const unsigned int brightness = message.hasOptions ? message.optionsCopy.brightness : 255;
+    if (item == g_ledLightPins.end() || brightness > 255) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid legacy LED brightness request");
+        return;
+    }
+    const std::size_t id = item - g_ledLightPins.begin();
+    g_ledLegacyBrightness[id] = static_cast<int>(brightness);
+    g_ledBrightnessDeferredNotified[id] = false;
+}
+
+void UpdateLegacyLedBrightness() {
+    if (!g_ledLightChain) return;
+    bool failed = false;
+    for (std::size_t i = 0; i < g_ledLegacyBrightness.size(); ++i) {
+        if (g_ledLegacyBrightness[i] < 0) continue;
+        const PBLightState* light = g_ledLightChain->Get(i);
+        if (light->animated || (light->currentValue > 0 && light->currentValue < 255)) {
+            if (!g_ledBrightnessDeferredNotified[i]) {
+                g_PBEngine.pbeSendConsole("RasPin: INFO: LED brightness deferred while per-light control is active");
+                g_ledBrightnessDeferredNotified[i] = true;
+            }
+            continue;
+        }
+        const LedLightPin& pin = g_ledLightPins[i];
+        if (pin.board >= static_cast<unsigned int>(g_PBEngine.m_numLEDChips) || pin.pin >= 16) {
+            failed = true;
+            continue;
+        }
+        LEDDriver& driver = g_PBEngine.m_LEDChip[pin.board];
+        driver.StageLEDBrightness(false, pin.pin, static_cast<uint8_t>(g_ledLegacyBrightness[i]));
+        if (driver.SendStagedLEDBrightness(pin.pin)) g_ledLegacyBrightness[i] = -1;
+        else failed = true;
+    }
+    if (failed && !g_ledBrightnessErrorReported) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Legacy LED brightness update failed; retrying");
+        g_ledBrightnessErrorReported = true;
+    } else if (!failed) {
+        g_ledBrightnessErrorReported = false;
+    }
+}
+
+void SetLedLightMode(unsigned int outputId, PBPinState state) {
+    PBLightChain& chain = LedLightChain();
+    const auto item = std::find_if(g_ledLightPins.begin(), g_ledLightPins.end(),
+        [outputId](const LedLightPin& pin) { return pin.outputId == static_cast<int>(outputId); });
+    if (item == g_ledLightPins.end() || (state != PB_ON && state != PB_OFF)) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid LED light output or state");
+        return;
+    }
+    const std::size_t id = static_cast<std::size_t>(item - g_ledLightPins.begin());
+    chain.SetIndividualMode(id, state == PB_ON ? 0xffffffffu : 0xff000000u);
+    if (item->board < static_cast<unsigned int>(g_PBEngine.m_numLEDChips) && item->pin < 16) {
+        LEDDriver& driver = g_PBEngine.m_LEDChip[item->board];
+        const LEDState actual = driver.GetLEDStateFromVal(
+            driver.ReadLEDControl(CurrentHW, static_cast<uint8_t>(item->pin / 4)), item->pin);
+        if (actual == LEDGroup || actual == LEDDimming) chain.Invalidate(id);
+    }
+}
+
+void InvalidateLedGroupControl(PBLightChain& chain, std::size_t id) {
+    const LedLightPin& pin = g_ledLightPins[id];
+    if (pin.board >= static_cast<unsigned int>(g_PBEngine.m_numLEDChips) || pin.pin >= 16) return;
+    LEDDriver& driver = g_PBEngine.m_LEDChip[pin.board];
+    const LEDState state = driver.GetLEDStateFromVal(
+        driver.ReadLEDControl(CurrentHW, static_cast<uint8_t>(pin.pin / 4)), pin.pin);
+    if (state == LEDGroup) chain.Invalidate(id);
+}
+
+void StageLedLight(std::size_t id, uint32_t value) {
+    const LedLightPin& pin = g_ledLightPins[id];
+    if (pin.board >= static_cast<unsigned int>(g_PBEngine.m_numLEDChips) || pin.pin >= 16) return;
+    LEDDriver& driver = g_PBEngine.m_LEDChip[pin.board];
+    if (value > 0 && value < 255)
+        driver.StageLEDBrightness(false, pin.pin, static_cast<uint8_t>(value));
+    else if (g_ledPending[id])
+        driver.StageLEDBrightness(false, pin.pin,
+            driver.ReadLEDBrightness(CurrentHW, static_cast<uint8_t>(pin.pin)));
+    driver.StageLEDControl(false, pin.pin, value == 0 ? LEDOff : value == 255 ? LEDOn : LEDDimming);
+}
+
+void UpdateLedLights() {
+    if (!g_ledLightChain) return;
+    PBLightChain& chain = *g_ledLightChain;
+    const bool ok = chain.Update(static_cast<uint32_t>(g_PBEngine.GetTickCountGfx()),
+        [&](const std::vector<uint32_t>& values, const std::vector<bool>& dirty) {
+            std::vector<bool> acknowledged(values.size(), true);
+            for (std::size_t i = 0; i < values.size(); ++i)
+                if (dirty[i] || g_ledPending[i]) StageLedLight(i, values[i]);
+            for (int board = 0; board < g_PBEngine.m_numLEDChips; ++board)
+                g_PBEngine.m_LEDChip[board].SendStagedLED();
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                if (!dirty[i] && !g_ledPending[i]) continue;
+                const LedLightPin& pin = g_ledLightPins[i];
+                bool applied = pin.board < static_cast<unsigned int>(g_PBEngine.m_numLEDChips) && pin.pin < 16;
+                if (applied) {
+                    LEDDriver& driver = g_PBEngine.m_LEDChip[pin.board];
+                    const LEDState actual = driver.GetLEDStateFromVal(
+                        driver.ReadLEDControl(CurrentHW, static_cast<uint8_t>(pin.pin / 4)), pin.pin);
+                    const LEDState expected = values[i] == 0 ? LEDOff : values[i] == 255 ? LEDOn : LEDDimming;
+                    applied = actual == expected && (expected != LEDDimming ||
+                        driver.ReadLEDBrightness(CurrentHW, static_cast<uint8_t>(pin.pin)) == values[i]);
+                }
+                acknowledged[i] = applied;
+                g_ledPending[i] = !applied;
+                if (applied && pin.outputId >= 0)
+                    g_outputDef[pin.outputId].lastState = values[i] ? PB_ON : PB_OFF;
+            }
+            return acknowledged;
+        });
+    for (std::size_t i = 0; i < g_ledPending.size(); ++i) {
+        if (!g_ledPending[i]) continue;
+        const PBLightState* light = chain.Get(i);
+        const uint32_t desired = PBLightOutputValue(light->type, light->resolvedValue);
+        StageLedLight(i, desired);
+        if (light->currentKnown && light->currentValue == desired) {
+            const LedLightPin& pin = g_ledLightPins[i];
+            bool applied = pin.board < static_cast<unsigned int>(g_PBEngine.m_numLEDChips) && pin.pin < 16;
+            if (applied) {
+                LEDDriver& driver = g_PBEngine.m_LEDChip[pin.board];
+                const LEDState expected = desired == 0 ? LEDOff : desired == 255 ? LEDOn : LEDDimming;
+                const LEDState actual = driver.GetLEDStateFromVal(
+                    driver.ReadLEDControl(CurrentHW, static_cast<uint8_t>(pin.pin / 4)), pin.pin);
+                applied = actual == expected && (expected != LEDDimming ||
+                    driver.ReadLEDBrightness(CurrentHW, static_cast<uint8_t>(pin.pin)) == desired);
+            }
+            if (applied) g_ledPending[i] = false;
+            else chain.Invalidate(i);
+        }
+    }
+    g_PBEngine.m_LEDSequenceInfo.sequenceEnabled = chain.IsSequenceActive();
+    UpdateLegacyLedBrightness();
+    if (!ok && !g_ledErrorReported) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: LED chain update failed; retrying");
+        g_ledErrorReported = true;
+    } else if (ok && std::find(g_ledPending.begin(), g_ledPending.end(), true) == g_ledPending.end()) {
+        g_ledErrorReported = false;
+    }
+}
+
+PBLightChain& GpioLightChain() {
+    if (!g_gpioLightChain || g_gpioLightChain->Size() == 0) {
+        std::vector<PBLightState> lights;
+        for (unsigned int i = 0; i < NUM_OUTPUTS; ++i) {
+            const stOutputDef& output = g_outputDef[i];
+            if (output.boardType != PB_RASPI || !output.isLight) continue;
+            PBLightState light;
+            light.type = PBLightType::Gpio;
+            light.pin = output.pin;
+            light.currentValue = output.lastState == PB_ON ? 255 : 0;
+            light.currentKnown = true;
+            light.nextValue = output.lastState == PB_ON ? 0xffffffffu : 0xff000000u;
+            light.currentModeValue = light.nextValue;
+            lights.push_back(light);
+            g_gpioLightOutputs.push_back(i);
+        }
+        g_gpioLightChain.reset(new PBLightChain(std::move(lights)));
+    }
+    return *g_gpioLightChain;
+}
+
+void SetGpioLightMode(unsigned int outputId, PBPinState state) {
+    PBLightChain& chain = GpioLightChain();
+    const auto id = std::find(g_gpioLightOutputs.begin(), g_gpioLightOutputs.end(), outputId);
+    if (id == g_gpioLightOutputs.end() || (state != PB_ON && state != PB_OFF)) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid GPIO light output or state");
+        return;
+    }
+    chain.SetMode(static_cast<std::size_t>(id - g_gpioLightOutputs.begin()),
+                  state == PB_ON ? 0xffffffffu : 0xff000000u);
+}
+
+void UpdateGpioLights() {
+    if (!g_gpioLightChain) return;
+    g_gpioLightChain->Update(static_cast<uint32_t>(g_PBEngine.GetTickCountGfx()),
+        [](const std::vector<uint32_t>& values, const std::vector<bool>& dirty) {
+            std::vector<bool> acknowledged(values.size(), true);
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                if (!dirty[i]) continue;
+                stOutputDef& output = g_outputDef[g_gpioLightOutputs[i]];
+                const bool on = values[i] != 0;
+#ifdef ENABLE_PINBALL_HARDWARE
+                digitalWrite(output.pin, on ? LOW : HIGH);
+#endif
+                output.lastState = on ? PB_ON : PB_OFF;
+            }
+            return acknowledged;
+        });
+}
+
+PBLightChain* NeoPixelLightChain(int driverIndex) {
+    auto driver = g_PBEngine.m_NeoPixelDriverMap.find(driverIndex);
+    if (driver == g_PBEngine.m_NeoPixelDriverMap.end()) return nullptr;
+    auto chain = g_neoPixelLightChains.find(driverIndex);
+    if (chain == g_neoPixelLightChains.end()) {
+        std::vector<PBLightState> lights(driver->second.GetNumLEDs());
+        for (auto& light : lights) light.type = PBLightType::NeoPixel;
+        chain = g_neoPixelLightChains.emplace(
+            std::piecewise_construct, std::forward_as_tuple(driverIndex),
+            std::forward_as_tuple(std::move(lights))).first;
+    }
+    return &chain->second;
+}
+
+uint32_t NeoPixelArgb(uint8_t red, uint8_t green, uint8_t blue, uint8_t brightness) {
+    return (static_cast<uint32_t>(brightness) << 24) |
+           (static_cast<uint32_t>(red) << 16) |
+           (static_cast<uint32_t>(green) << 8) | blue;
+}
+
+void UpdateNeoPixelLightChains() {
+    const uint32_t tick = static_cast<uint32_t>(g_PBEngine.GetTickCountGfx());
+    for (auto& entry : g_neoPixelLightChains) {
+        auto driverIt = g_PBEngine.m_NeoPixelDriverMap.find(entry.first);
+        if (driverIt == g_PBEngine.m_NeoPixelDriverMap.end()) continue;
+        NeoPixelDriver& driver = driverIt->second;
+        PBLightChain& chain = entry.second;
+        chain.SetAlphaLimit(driver.GetMaxBrightness());
+        const auto stage = [&](std::size_t i) {
+            const uint32_t value = chain.Get(i)->resolvedValue;
+            driver.StageNeoPixel(static_cast<unsigned int>(i),
+                static_cast<uint8_t>(value >> 16), static_cast<uint8_t>(value >> 8),
+                static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 24));
+        };
+        const bool ok = chain.Update(tick, [&](const std::vector<uint32_t>&,
+                                                const std::vector<bool>& dirty) {
+            for (std::size_t i = 0; i < dirty.size(); ++i) {
+                if (!dirty[i] && !driver.IsPixelStaged(static_cast<unsigned int>(i))) continue;
+                stage(i);
+            }
+            driver.SendStagedNeoPixels();
+            const bool sent = driver.GetTimingMethod() != NEOPIXEL_TIMING_DISABLED &&
+                              !driver.HasStagedChanges();
+            return std::vector<bool>(dirty.size(), sent);
+        });
+        auto sequence = g_PBEngine.m_NeoPixelSequenceMap.find(entry.first);
+        if (sequence != g_PBEngine.m_NeoPixelSequenceMap.end())
+            sequence->second.sequenceEnabled = chain.IsSequenceActive();
+        if (driver.HasStagedChanges()) {
+            for (std::size_t i = 0; i < chain.Size(); ++i) {
+                if (driver.IsPixelStaged(static_cast<unsigned int>(i))) stage(i);
+            }
+        }
+        if (!ok && g_neoPixelErrorsReported.insert(entry.first).second) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: NeoPixel chain " +
+                std::to_string(entry.first) +
+                (driver.GetTimingMethod() == NEOPIXEL_TIMING_DISABLED
+                    ? " is disabled; update not applied" : " update failed; retrying"));
+        } else if (ok) {
+            g_neoPixelErrorsReported.erase(entry.first);
+        }
+    }
+}
+
+bool StartGeneratedLightAnimation(const stOutputMessage& message, PBLightChain& chain,
+                                  const std::string& expectedChain,
+                                  std::size_t maxId = static_cast<std::size_t>(-1)) {
+    if (!g_PBEngine.m_lightAnimationsValid) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Light animation configuration is invalid");
+        return false;
+    }
+    if (!message.hasOptions || message.optionsCopy.setLightAnimation == nullptr) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Missing light animation definition");
+        return false;
+    }
+    const PBGeneratedLightAnimation& animation = *message.optionsCopy.setLightAnimation;
+    if (animation.chain == nullptr || expectedChain != animation.chain ||
+        animation.steps == nullptr || animation.count == 0) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Light animation is incompatible with " + expectedChain);
+        return false;
+    }
+    std::vector<PBLightAnimationStep> steps;
+    steps.reserve(animation.count);
+    for (unsigned int i = 0; i < animation.count; ++i) {
+        const PBGeneratedLightStep& source = animation.steps[i];
+        if (source.values == nullptr || source.count == 0) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Light animation contains an empty step");
+            return false;
+        }
+        PBLightAnimationStep step;
+        step.durationMs = source.durationMs;
+        step.values.reserve(source.count);
+        for (unsigned int j = 0; j < source.count; ++j) {
+            if (source.values[j].id >= maxId) {
+                g_PBEngine.pbeSendConsole("RasPin: ERROR: Light animation ID is not configured for " + expectedChain);
+                return false;
+            }
+            step.values.push_back({source.values[j].id, source.values[j].argb});
+        }
+        steps.push_back(std::move(step));
+    }
+    std::string error;
+    if (!chain.StartSequence(steps, animation.loop,
+                             static_cast<uint32_t>(g_PBEngine.GetTickCountGfx()), error)) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Light animation " +
+                                 std::string(animation.name ? animation.name : "<unnamed>") + ": " + error);
+        return false;
+    }
+    return true;
+}
+
+void ProcessGeneratedNeoPixelAnimation(const stOutputMessage& message, const stOutputDef& output) {
+    if (message.outputState == PB_OFF) {
+        EndNeoPixelSequence(static_cast<int>(output.boardIndex));
+        return;
+    }
+    if (message.outputState != PB_ON) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid light animation state");
+        return;
+    }
+    PBLightChain* chain = NeoPixelLightChain(static_cast<int>(output.boardIndex));
+    if (chain == nullptr) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: NeoPixel chain " +
+                                 std::to_string(output.boardIndex) + " is not initialized");
+        return;
+    }
+    if (!StartGeneratedLightAnimation(message, *chain, "NEO" + std::to_string(output.boardIndex)))
+        return;
+    stNeoPixelSequenceInfo& info = g_PBEngine.m_NeoPixelSequenceMap[output.boardIndex];
+    info.sequenceEnabled = true;
+    info.driverIndex = output.boardIndex;
+}
+
+void ProcessGeneratedGpioAnimation(const stOutputMessage& message) {
+    if (message.outputState == PB_OFF) {
+        if (g_gpioLightChain) g_gpioLightChain->StopSequence();
+    } else if (message.outputState == PB_ON) {
+        StartGeneratedLightAnimation(message, GpioLightChain(), "GPIO");
+    } else {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid light animation state");
+    }
+}
+
+void ProcessGeneratedLedAnimation(const stOutputMessage& message) {
+    PBLightChain& chain = LedLightChain();
+    if (message.outputState == PB_OFF) {
+        chain.StopSequence();
+    } else if (message.outputState == PB_ON) {
+        if (StartGeneratedLightAnimation(message, chain, "LED", g_ledConfiguredCount)) {
+            for (std::size_t i = 0; i < g_ledConfiguredCount; ++i)
+                if (chain.Get(i)->animated) InvalidateLedGroupControl(chain, i);
+        }
+    } else {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid light animation state");
+    }
+}
+
+void ProcessLightPreset(const stOutputMessage& message, const stOutputDef& output) {
+    if (!g_PBEngine.m_lightAnimationsValid || !message.hasOptions ||
+        !message.optionsCopy.setLightPreset) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid light preset");
+        return;
+    }
+    PBLightChain* chain = nullptr;
+    std::size_t limit = 0;
+    std::string name;
+    if (output.boardType == PB_LED) {
+        chain = &LedLightChain();
+        limit = g_ledConfiguredCount;
+        name = "LED";
+    } else if (output.boardType == PB_RASPI && output.isLight) {
+        chain = &GpioLightChain();
+        limit = chain->Size();
+        name = "GPIO";
+    } else if (output.boardType == PB_NEOPIXEL) {
+        chain = NeoPixelLightChain(static_cast<int>(output.boardIndex));
+        if (chain) limit = chain->Size();
+        name = "NEO" + std::to_string(output.boardIndex);
+    }
+    const PBGeneratedLightPreset& preset = *message.optionsCopy.setLightPreset;
+    if (!chain || !preset.chain || (name != preset.chain && std::string(preset.chain) != "ALL") ||
+        (preset.count && !preset.values)) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Light preset is incompatible with " + name);
+        return;
+    }
+    std::vector<PBLightAnimationValue> values;
+    for (unsigned int i = 0; i < preset.count; ++i)
+        values.push_back({preset.values[i].id, preset.values[i].argb});
+    std::string error;
+    if (!chain->SetPreset(limit, preset.hasDefault, preset.defaultArgb, values, error)) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Light preset " +
+                                  std::string(preset.name ? preset.name : "<unnamed>") + ": " + error);
+    } else if (output.boardType == PB_LED) {
+        if (preset.hasDefault) {
+            for (std::size_t i = 0; i < limit; ++i) InvalidateLedGroupControl(*chain, i);
+        } else {
+            for (const PBLightAnimationValue& value : values) {
+                const std::size_t count = chain->Get(value.id)->rgbMember ? 3 : 1;
+                for (std::size_t i = 0; i < count; ++i)
+                    InvalidateLedGroupControl(*chain, value.id + i);
+            }
+        }
+    }
+}
+
+void ProcessLightCommand(const stOutputMessage& message, const stOutputDef& output) {
+    if (!message.hasOptions) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Missing light command options");
+        return;
+    }
+    PBLightChain* chain = nullptr;
+    std::size_t limit = 0;
+    std::size_t outputLight = static_cast<std::size_t>(-1);
+    if (output.boardType == PB_LED) {
+        chain = &LedLightChain();
+        limit = g_ledConfiguredCount;
+        const auto found = std::find_if(g_ledLightPins.begin(), g_ledLightPins.begin() + limit,
+            [&](const LedLightPin& pin) { return pin.outputId == static_cast<int>(message.outputId); });
+        if (found != g_ledLightPins.begin() + limit) outputLight = found - g_ledLightPins.begin();
+    } else if (output.boardType == PB_RASPI && output.isLight) {
+        chain = &GpioLightChain();
+        limit = chain->Size();
+        const auto found = std::find(g_gpioLightOutputs.begin(), g_gpioLightOutputs.end(), message.outputId);
+        if (found != g_gpioLightOutputs.end()) outputLight = found - g_gpioLightOutputs.begin();
+    } else if (output.boardType == PB_NEOPIXEL) {
+        chain = NeoPixelLightChain(static_cast<int>(output.boardIndex));
+        if (chain) limit = chain->Size();
+    }
+    if (!chain) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Light command references an unavailable chain");
+        return;
+    }
+    const stOutputOptions& options = message.optionsCopy;
+    const std::size_t id = options.lightId == PB_OUTPUT_LIGHT ? outputLight : options.lightId;
+    bool valid = true;
+    if (id == PB_ALL_LIGHTS) {
+        if (message.outputMsg == PB_OMSG_LIGHT_SET) {
+            std::string error;
+            valid = chain->SetPreset(limit, true, options.lightMain, {}, error);
+        } else {
+            const uint32_t tick = static_cast<uint32_t>(g_PBEngine.GetTickCountGfx());
+            for (std::size_t i = 0; i < limit; ++i)
+                chain->SetIndividualBlink(i, options.lightMain, options.lightAlternate,
+                                          options.onBlinkMS, options.offBlinkMS, tick);
+        }
+    } else if (id >= limit) {
+        valid = false;
+    } else if (message.outputMsg == PB_OMSG_LIGHT_SET) {
+        valid = chain->SetMode(id, options.lightMain);
+    } else {
+        valid = chain->SetBlink(id, options.lightMain, options.lightAlternate,
+                                options.onBlinkMS, options.offBlinkMS,
+                                static_cast<uint32_t>(g_PBEngine.GetTickCountGfx()));
+    }
+    if (valid && output.boardType == PB_LED) {
+        if (id == PB_ALL_LIGHTS) {
+            for (std::size_t i = 0; i < limit; ++i) InvalidateLedGroupControl(*chain, i);
+        } else {
+            const std::size_t count = chain->Get(id)->rgbMember ? 3 : 1;
+            for (std::size_t i = 0; i < count; ++i) InvalidateLedGroupControl(*chain, id + i);
+        }
+    }
+    if (!valid)
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid light ID or RGB group");
+}
+
+void ProcessSharedLedSequence(const stOutputMessage& message) {
+    PBLightChain& chain = LedLightChain();
+    if (message.outputState == PB_OFF) {
+        chain.StopSequence();
+        return;
+    }
+    if (message.outputState != PB_ON || !message.hasOptions ||
+        !message.optionsCopy.setLEDSequence || !message.optionsCopy.setLEDSequence->steps ||
+        message.optionsCopy.setLEDSequence->stepCount <= 0) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid LED sequence");
+        return;
+    }
+    PBLightLoopMode loop;
+    switch (message.optionsCopy.loopMode) {
+        case PB_NOLOOP: loop = PBLightLoopMode::Once; break;
+        case PB_LOOP: loop = PBLightLoopMode::Loop; break;
+        case PB_PINGPONG: loop = PBLightLoopMode::PingPong; break;
+        case PB_PINGPONGLOOP: loop = PBLightLoopMode::PingPongLoop; break;
+        default:
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid LED sequence loop mode");
+            return;
+    }
+    const LEDSequence& sequence = *message.optionsCopy.setLEDSequence;
+    std::vector<PBLightAnimationStep> steps;
+    steps.reserve(sequence.stepCount);
+    for (int stepIndex = 0; stepIndex < sequence.stepCount; ++stepIndex) {
+        const stLEDSequence& source = sequence.steps[stepIndex];
+        const uint64_t duration = static_cast<uint64_t>(source.onDurationMS) + source.offDurationMS;
+        if (duration == 0 || duration > UINT32_MAX) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid LED sequence duration");
+            return;
+        }
+        PBLightAnimationStep step;
+        step.durationMs = static_cast<uint32_t>(duration);
+        for (std::size_t id = 0; id < g_ledLightPins.size(); ++id) {
+            const LedLightPin& pin = g_ledLightPins[id];
+            if (pin.board >= MAX_LED_CHIPS || pin.pin >= 16 ||
+                !(message.optionsCopy.activeLEDMask[pin.board] & (1u << pin.pin))) continue;
+            const bool on = (source.LEDOnBits[pin.board] & (1u << pin.pin)) != 0;
+            step.values.push_back({id, on ? 0xffffffffu : 0xff000000u});
+        }
+        steps.push_back(std::move(step));
+    }
+    std::string error;
+    if (!chain.StartSequence(steps, loop, static_cast<uint32_t>(g_PBEngine.GetTickCountGfx()), error, false)) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: LED sequence: " + error);
+        return;
+    }
+    for (const PBLightAnimationValue& value : steps.front().values) {
+        InvalidateLedGroupControl(chain, value.id);
+        const int outputId = g_ledLightPins[value.id].outputId;
+        if (outputId >= 0) g_PBEngine.m_outputPulseMap.erase(static_cast<unsigned int>(outputId));
+    }
+}
+}
+
+bool PBSetLightChainUpdateInterval(PBBoardType type, unsigned int boardIndex, uint32_t intervalMs) {
+    PBLightChain* chain = nullptr;
+    if (type == PB_RASPI && boardIndex == 0) chain = &GpioLightChain();
+    else if (type == PB_LED && boardIndex == 0 && g_PBEngine.m_numLEDChips > 0) chain = &LedLightChain();
+    else if (type == PB_NEOPIXEL && boardIndex <= static_cast<unsigned int>(INT_MAX))
+        chain = NeoPixelLightChain(static_cast<int>(boardIndex));
+    if (chain == nullptr || chain->Size() == 0) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: Cannot set update interval for this light chain");
+        return false;
+    }
+    chain->SetUpdateInterval(intervalMs);
+    return true;
+}
 
 // Helper: returns true if the given path is an existing directory (cross-platform)
 static bool PathIsDirectory(const std::string& path) {
@@ -170,14 +788,44 @@ bool PBSimulatorProcessOutput() {
         stOutputMessage tempMessage = g_PBEngine.m_outputQueue.front();
         g_PBEngine.m_outputQueue.pop();
 
+        if (tempMessage.hasOptions) tempMessage.options = &tempMessage.optionsCopy;
         unsigned int outputId = tempMessage.outputId;
-        if (outputId >= NUM_OUTPUTS) continue;
+        if (outputId >= NUM_OUTPUTS) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid output ID " + std::to_string(outputId));
+            continue;
+        }
 
-        if (g_PBEngine.m_outputPulseMap.find(outputId) != g_PBEngine.m_outputPulseMap.end()) continue;
+        if ((tempMessage.outputMsg == PB_OMSG_GENERIC_IO || tempMessage.outputMsg == PB_OMSG_LED ||
+             tempMessage.outputMsg == PB_OMSG_LEDSET_BRIGHTNESS) &&
+            g_PBEngine.m_outputPulseMap.find(outputId) != g_PBEngine.m_outputPulseMap.end()) continue;
 
         stOutputDef& outputDef = g_outputDef[outputId];
 
-        if (tempMessage.outputMsg == PB_OMSG_GENERIC_IO || tempMessage.outputMsg == PB_OMSG_LED) {
+        if (tempMessage.outputMsg == PB_OMSG_NEOPIXEL && outputDef.boardType == PB_NEOPIXEL) {
+            ProcessNeoPixelOutputMessage(tempMessage, outputDef);
+        } else if (tempMessage.outputMsg == PB_OMSG_LIGHT_PRESET) {
+            ProcessLightPreset(tempMessage, outputDef);
+        } else if (tempMessage.outputMsg == PB_OMSG_LIGHT_SET ||
+                   tempMessage.outputMsg == PB_OMSG_LIGHT_BLINK) {
+            ProcessLightCommand(tempMessage, outputDef);
+        } else if (tempMessage.outputMsg == PB_OMSG_LIGHT_ANIMATION) {
+            if (outputDef.boardType == PB_NEOPIXEL)
+                ProcessGeneratedNeoPixelAnimation(tempMessage, outputDef);
+            else if (outputDef.boardType == PB_RASPI && outputDef.isLight)
+                ProcessGeneratedGpioAnimation(tempMessage);
+            else if (outputDef.boardType == PB_LED)
+                ProcessGeneratedLedAnimation(tempMessage);
+            else
+                g_PBEngine.pbeSendConsole("RasPin: ERROR: Output is not a light chain");
+        } else if (tempMessage.outputMsg == PB_OMSG_LED_SEQUENCE) {
+            ProcessSharedLedSequence(tempMessage);
+        } else if (tempMessage.outputMsg == PB_OMSG_LEDSET_BRIGHTNESS &&
+                   outputDef.boardType == PB_LED) {
+            QueueLegacyLedBrightness(tempMessage);
+        } else if (tempMessage.outputMsg == PB_OMSG_NEOPIXEL_SEQUENCE &&
+                   outputDef.boardType == PB_NEOPIXEL) {
+            ProcessNeoPixelSequenceMessage(tempMessage);
+        } else if (tempMessage.outputMsg == PB_OMSG_GENERIC_IO || tempMessage.outputMsg == PB_OMSG_LED) {
             bool isPulseOutput = tempMessage.usePulse && (outputDef.onTimeMS > 0 || outputDef.offTimeMS > 0);
             if (isPulseOutput) {
                 stOutputPulse pulse;
@@ -187,7 +835,12 @@ bool PBSimulatorProcessOutput() {
                 pulse.startTickMS = tempMessage.sentTick;
                 g_PBEngine.m_outputPulseMap[outputId] = pulse;
             }
-            outputDef.lastState = tempMessage.outputState;
+            if (outputDef.boardType == PB_RASPI && outputDef.isLight)
+                SetGpioLightMode(outputId, tempMessage.outputState);
+            else if (outputDef.boardType == PB_LED && tempMessage.outputMsg == PB_OMSG_LED)
+                SetLedLightMode(outputId, tempMessage.outputState);
+            else
+                outputDef.lastState = tempMessage.outputState;
         }
     }
 
@@ -197,15 +850,31 @@ bool PBSimulatorProcessOutput() {
         stOutputPulse& pulse = it->second;
         unsigned long elapsed = currentMS - pulse.startTickMS;
         if (elapsed >= (unsigned long)(pulse.onTimeMS + pulse.offTimeMS)) {
-            if (pulse.outputId < NUM_OUTPUTS) g_outputDef[pulse.outputId].lastState = PB_OFF;
+            if (pulse.outputId < NUM_OUTPUTS) {
+                stOutputDef& output = g_outputDef[pulse.outputId];
+                if (output.boardType == PB_RASPI && output.isLight)
+                    SetGpioLightMode(pulse.outputId, PB_OFF);
+                else if (output.boardType == PB_LED)
+                    SetLedLightMode(pulse.outputId, PB_OFF);
+                else output.lastState = PB_OFF;
+            }
             it = g_PBEngine.m_outputPulseMap.erase(it);
         } else {
-            if (elapsed >= (unsigned long)pulse.onTimeMS && pulse.outputId < NUM_OUTPUTS)
-                g_outputDef[pulse.outputId].lastState = PB_OFF;
+            if (elapsed >= (unsigned long)pulse.onTimeMS && pulse.outputId < NUM_OUTPUTS) {
+                stOutputDef& output = g_outputDef[pulse.outputId];
+                if (output.boardType == PB_RASPI && output.isLight)
+                    SetGpioLightMode(pulse.outputId, PB_OFF);
+                else if (output.boardType == PB_LED)
+                    SetLedLightMode(pulse.outputId, PB_OFF);
+                else output.lastState = PB_OFF;
+            }
             ++it;
         }
     }
 
+    UpdateGpioLights();
+    UpdateLedLights();
+    UpdateNeoPixelLightChains();
     return true;
 }
 #endif
@@ -600,12 +1269,9 @@ bool  PBProcessInput() {
 }
 
 // Process output messages from the output queue, sending them to the appropriate hardware
-// Key Points - there are two deferred modes for output messages - Pulse outputs and LED sequences
+// Pulse outputs ignore new messages until their fixed timing completes.
 //   Pulse Outputs:  Once fired, the pulse must be completed (fixed on/off times).  Any message for that outputId is ignored until the pulse is complete
 //                   These are intended to used for things like slingshots, which may need to ignore messages, inputs while the pulse is active
-//
-//   LED Sequence:  Can be set per LED control chip.  Once started, all LED output messages for that chip put into a deferred queue until the sequence is stopped
-//                  The deferred queue is processed in the same order as the messages were received once the sequence is stopped
 //
 // Note: LED and IO chips are most efficient at managing I2C as HW transactions will only happen when there are changes to the staged values
 //       Raspberry PI GPIOs and LED Config changes are generally sent immediately as there is no staging capability - so use these messages sparingly
@@ -624,6 +1290,11 @@ bool PBProcessOutput() {
 
         // Find the output definition that matches this outputId
         int outputDefIndex = FindOutputDefIndex(tempMessage.outputId);
+        if (outputDefIndex == -1) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid output ID " +
+                                     std::to_string(tempMessage.outputId));
+            continue;
+        }
 
         // If we found a matching output definition, process it
         if (outputDefIndex != -1) {
@@ -644,7 +1315,7 @@ bool PBProcessOutput() {
                     if (outputDef.boardType == PB_LED) ProcessLEDConfigMessage(tempMessage, outputDef);
                     break;
                 case PB_OMSG_LED_SEQUENCE:
-                    ProcessLEDSequenceMessage(tempMessage);
+                    ProcessSharedLedSequence(tempMessage);
                     skipProcessing = true;
                     break;
                 case PB_OMSG_NEOPIXEL:
@@ -653,6 +1324,23 @@ bool PBProcessOutput() {
                 case PB_OMSG_NEOPIXEL_SEQUENCE:
                     ProcessNeoPixelSequenceMessage(tempMessage);
                     skipProcessing = true;
+                    break;
+                case PB_OMSG_LIGHT_ANIMATION:
+                    if (outputDef.boardType == PB_NEOPIXEL)
+                        ProcessGeneratedNeoPixelAnimation(tempMessage, outputDef);
+                    else if (outputDef.boardType == PB_RASPI && outputDef.isLight)
+                        ProcessGeneratedGpioAnimation(tempMessage);
+                    else if (outputDef.boardType == PB_LED)
+                        ProcessGeneratedLedAnimation(tempMessage);
+                    else
+                        g_PBEngine.pbeSendConsole("RasPin: ERROR: Output is not a light chain");
+                    break;
+                case PB_OMSG_LIGHT_PRESET:
+                    ProcessLightPreset(tempMessage, outputDef);
+                    break;
+                case PB_OMSG_LIGHT_SET:
+                case PB_OMSG_LIGHT_BLINK:
+                    ProcessLightCommand(tempMessage, outputDef);
                     break;
                 default:
                     break;
@@ -664,29 +1352,15 @@ bool PBProcessOutput() {
     
     // Process pulse outputs from the pulse map
     ProcessActivePulseOutputs();
+    UpdateGpioLights();
     
     // Send all staged outputs to IODriver chips
     SendAllStagedIO();
     
-    // Handle LED sequence processing or deferred queue
-    if (g_PBEngine.m_LEDSequenceInfo.sequenceEnabled) {
-        ProcessActiveLEDSequence();
-    } else {
-        ProcessDeferredLEDQueue();
-    }
-    
-    // Send all staged outputs to LED chips
-    SendAllStagedLED();
-    
-    // Handle NeoPixel sequence processing for each driver
-    for (auto& pair : g_PBEngine.m_NeoPixelSequenceMap) {
-        if (pair.second.sequenceEnabled) {
-            ProcessActiveNeoPixelSequence(pair.first);
-        }
-    }
+    UpdateLedLights();
     
     // Send all staged outputs to NeoPixel drivers
-    SendAllStagedNeoPixels();
+    UpdateNeoPixelLightChains();
     
     return true;
 }
@@ -694,7 +1368,7 @@ bool PBProcessOutput() {
 // Helper function to find output definition index by outputId
 // Since outputId is the array index (pre-validated), this is trivial
 int FindOutputDefIndex(unsigned int outputId) {
-    return outputId;
+    return outputId < NUM_OUTPUTS ? static_cast<int>(outputId) : -1;
 }
 
 // Helper function to send all staged IO outputs to hardware
@@ -709,78 +1383,6 @@ void SendAllStagedLED() {
     for (int i = 0; i < g_PBEngine.m_numLEDChips; i++) {
         g_PBEngine.m_LEDChip[i].SendStagedLED();
     }
-}
-
-// Process LED sequence start/stop messages
-void ProcessLEDSequenceMessage(const stOutputMessage& message) {
-    if (message.outputState == PB_ON && message.options != nullptr) {
-        // Start LED sequence mode
-        unsigned long currentTick = g_PBEngine.GetTickCountGfx();
-        bool sequenceAlreadyActive = g_PBEngine.m_LEDSequenceInfo.sequenceEnabled;
-        
-        g_PBEngine.m_LEDSequenceInfo.sequenceEnabled = true;
-        g_PBEngine.m_LEDSequenceInfo.firstTime = true;
-        g_PBEngine.m_LEDSequenceInfo.sequenceStartTick = currentTick;
-        g_PBEngine.m_LEDSequenceInfo.stepStartTick = currentTick;
-        g_PBEngine.m_LEDSequenceInfo.currentSeqIndex = 0;
-        g_PBEngine.m_LEDSequenceInfo.previousSeqIndex = -1; // Initialize to indicate never set
-        g_PBEngine.m_LEDSequenceInfo.indexStep = 1;
-        
-        g_PBEngine.m_LEDSequenceInfo.loopMode = message.options->loopMode;
-        g_PBEngine.m_LEDSequenceInfo.pLEDSequence = const_cast<LEDSequence*>(message.options->setLEDSequence);
-            
-        // Copy activeLEDMask from output options to sequence info
-        for (int chipIndex = 0; chipIndex < g_PBEngine.m_numLEDChips; chipIndex++) {
-            g_PBEngine.m_LEDSequenceInfo.activeLEDMask[chipIndex] = message.options->activeLEDMask[chipIndex];
-        }
-        
-        // Only save hardware state if no sequence was already active
-        // We want to preserve the original pre-sequence state, not intermediate sequence states
-        if (!sequenceAlreadyActive) {
-            // Send all staged LED values to hardware BEFORE saving state
-            // This ensures we capture the actual current hardware state, not pending staged changes
-            SendAllStagedLED();
-            
-            // Now save the current hardware state for later restoration
-            for (int chipIndex = 0; chipIndex < g_PBEngine.m_numLEDChips; chipIndex++) {
-                // Save all 4 LED control registers for later restore 
-                for (int regIndex = 0; regIndex < 4; regIndex++) {
-                    g_PBEngine.m_LEDSequenceInfo.previousLEDValues[chipIndex][regIndex] = g_PBEngine.m_LEDChip[chipIndex].ReadLEDControl(CurrentHW, regIndex);
-                }
-            }
-        }
-        
-        // Clear pulse map and stage LEDs to OFF for all active pins
-        for (int chipIndex = 0; chipIndex < g_PBEngine.m_numLEDChips; chipIndex++) {
-            // For each active pin, clear it from pulse map and stage to OFF
-            uint16_t activeMask = g_PBEngine.m_LEDSequenceInfo.activeLEDMask[chipIndex];
-            for (int pin = 0; pin < 16; pin++) {
-                if (activeMask & (1 << pin)) {
-                    // Find output ID for this chip/pin combination
-                    for (size_t i = 0; i < NUM_OUTPUTS; i++) {
-                        if (g_outputDef[i].boardType == PB_LED && 
-                            g_outputDef[i].boardIndex == chipIndex && 
-                            g_outputDef[i].pin == pin) {
-                            
-                            // Remove from pulse map if present (using array index as ID)
-                            auto pulseIt = g_PBEngine.m_outputPulseMap.find(i);
-                            if (pulseIt != g_PBEngine.m_outputPulseMap.end()) {
-                                g_PBEngine.m_outputPulseMap.erase(pulseIt);
-                            }
-                            
-                            // Stage LED to OFF
-                            g_PBEngine.m_LEDChip[chipIndex].StageLEDControl(false, pin, LEDOff);
-                            g_outputDef[i].lastState = PB_OFF;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-} else {
-    // Stop LED sequence mode
-    EndLEDSequence();
-}
 }
 
 // Process IO and RASPI output messages
@@ -808,7 +1410,8 @@ void ProcessIOOutputMessage(const stOutputMessage& message, stOutputDef& outputD
         
         if (outputDef.boardType == PB_RASPI) {
             // Send immediately to GPIO pin
-            digitalWrite(outputDef.pin, outputValue);
+            if (outputDef.isLight) SetGpioLightMode(message.outputId, message.outputState);
+            else digitalWrite(outputDef.pin, outputValue);
         } else if (outputDef.boardType == PB_IO) {
             // Stage the output value to the appropriate IODriver chip
             if (outputDef.boardIndex < g_PBEngine.m_numIOChips) {
@@ -817,30 +1420,13 @@ void ProcessIOOutputMessage(const stOutputMessage& message, stOutputDef& outputD
         }
         
         // Update the lastState in the output definition
-        outputDef.lastState = message.outputState;
+        if (!(outputDef.boardType == PB_RASPI && outputDef.isLight))
+            outputDef.lastState = message.outputState;
     }
 }
 
 // Process LED output messages
-void ProcessLEDOutputMessage(const stOutputMessage& message, stOutputDef& outputDef, bool skipSequenceCheck) {
-    // Check if LED sequence is active for this specific chip/pin (unless skip is requested)
-    if (!skipSequenceCheck) {
-        bool sequenceActiveForPin = false;
-        if (g_PBEngine.m_LEDSequenceInfo.sequenceEnabled && 
-            outputDef.boardIndex < g_PBEngine.m_numLEDChips) {
-            // Check if this specific pin is in the active LED mask
-            sequenceActiveForPin = (g_PBEngine.m_LEDSequenceInfo.activeLEDMask[outputDef.boardIndex] & (1 << outputDef.pin)) != 0;
-        }
-        
-        if (sequenceActiveForPin) {
-            // Push message to deferred queue, but check size limit
-            if (g_PBEngine.m_deferredQueue.size() < MAX_DEFERRED_LED_QUEUE) {
-                g_PBEngine.m_deferredQueue.push(message);
-            }
-            // Drop message if queue is full
-            return;
-        }
-    }
+void ProcessLEDOutputMessage(const stOutputMessage& message, stOutputDef& outputDef) {
 
      // Check if it's currently in the pulse output map - if so, ignore this message
     if (g_PBEngine.m_outputPulseMap.find(message.outputId) != g_PBEngine.m_outputPulseMap.end()) {
@@ -861,21 +1447,10 @@ void ProcessLEDOutputMessage(const stOutputMessage& message, stOutputDef& output
     } else {
         // Handle regular LED pin control
         if (message.outputMsg == PB_OMSG_LED) {
-            // Stage the LED control to the appropriate LED chip
-            if (outputDef.boardIndex < g_PBEngine.m_numLEDChips) {
-                LEDState ledState = (message.outputState == PB_ON) ? LEDOn : LEDOff;
-                g_PBEngine.m_LEDChip[outputDef.boardIndex].StageLEDControl(false, outputDef.pin, ledState);
-            }
-            
-            // Update the lastState in the output definition
-            outputDef.lastState = message.outputState;
+            SetLedLightMode(message.outputId, message.outputState);
         }
         else if (message.outputMsg == PB_OMSG_LEDSET_BRIGHTNESS) {
-            // Stage the LED brightness to the appropriate LED chip
-            if (outputDef.boardIndex < g_PBEngine.m_numLEDChips) {
-                uint8_t brightness = message.options ? message.options->brightness : 255;
-                g_PBEngine.m_LEDChip[outputDef.boardIndex].StageLEDBrightness(false, outputDef.pin, brightness);
-            }
+            QueueLegacyLedBrightness(message);
         }
     }
 }
@@ -913,27 +1488,27 @@ void ProcessActivePulseOutputs() {
             if (elapsedTime < pulse.onTimeMS) {
                 // ON phase
                 if (outputDef.boardType == PB_RASPI) {
-                    int outputValue = LOW;
-                    digitalWrite(outputDef.pin, outputValue);
+                    if (outputDef.isLight) SetGpioLightMode(pulse.outputId, PB_ON);
+                    else digitalWrite(outputDef.pin, LOW);
                 } else if (outputDef.boardType == PB_IO && outputDef.boardIndex < g_PBEngine.m_numIOChips) {
                     g_PBEngine.m_IOChip[outputDef.boardIndex].StageOutputPin(outputDef.pin, PB_ON);
                 } else if (outputDef.boardType == PB_LED && outputDef.boardIndex < g_PBEngine.m_numLEDChips) {
-                    // Stage the LED ON to the appropriate LED chip
-                    g_PBEngine.m_LEDChip[outputDef.boardIndex].StageLEDControl(false, outputDef.pin, LEDOn);
+                    SetLedLightMode(pulse.outputId, PB_ON);
                 }
-                outputDef.lastState = PB_ON;
+                if (!(outputDef.boardType == PB_RASPI && outputDef.isLight) && outputDef.boardType != PB_LED)
+                    outputDef.lastState = PB_ON;
             } else if (elapsedTime >= pulse.onTimeMS ) {
                 // OFF phase
                 if (outputDef.boardType == PB_RASPI) {
-                    int outputValue = HIGH;
-                    digitalWrite(outputDef.pin, outputValue);
+                    if (outputDef.isLight) SetGpioLightMode(pulse.outputId, PB_OFF);
+                    else digitalWrite(outputDef.pin, HIGH);
                 } else if (outputDef.boardType == PB_IO && outputDef.boardIndex < g_PBEngine.m_numIOChips) {
                     g_PBEngine.m_IOChip[outputDef.boardIndex].StageOutputPin(outputDef.pin, PB_OFF);
                 } else if (outputDef.boardType == PB_LED && outputDef.boardIndex < g_PBEngine.m_numLEDChips) {
-                    // Stage the LED OFF to the appropriate LED chip
-                    g_PBEngine.m_LEDChip[outputDef.boardIndex].StageLEDControl(false, outputDef.pin, LEDOff);
+                    SetLedLightMode(pulse.outputId, PB_OFF);
                 }
-                outputDef.lastState = PB_OFF;
+                if (!(outputDef.boardType == PB_RASPI && outputDef.isLight) && outputDef.boardType != PB_LED)
+                    outputDef.lastState = PB_OFF;
                 if (elapsedTime >= (pulse.onTimeMS + pulse.offTimeMS)) {
                     // Pulse complete
                     pulseComplete = true;
@@ -952,231 +1527,9 @@ void ProcessActivePulseOutputs() {
     }
 }
 
-// Process active LED sequence progression and loop handling
-void ProcessActiveLEDSequence() {
-    // Check if sequence time has completed (implement sequence timing logic)
-    
-    if (g_PBEngine.m_LEDSequenceInfo.pLEDSequence != nullptr && 
-        g_PBEngine.m_LEDSequenceInfo.pLEDSequence->stepCount > 0) {
-        
-        unsigned long currentTick = g_PBEngine.GetTickCountGfx();
-        int nextSeqIndex = g_PBEngine.m_LEDSequenceInfo.currentSeqIndex;
-        bool shouldAdvanceSequence = false;
-        bool isFirstTime = g_PBEngine.m_LEDSequenceInfo.firstTime;
-        
-        // On first time through, reset the step start tick to current time
-        // This ensures we don't skip the first step due to time elapsed during initialization
-        if (isFirstTime) {
-            g_PBEngine.m_LEDSequenceInfo.stepStartTick = currentTick;
-            g_PBEngine.m_LEDSequenceInfo.firstTime = false;
-        }
-        
-        // Initialize step timing when index changes (but not on firstTime, as it's already set above)
-        if (g_PBEngine.m_LEDSequenceInfo.previousSeqIndex != g_PBEngine.m_LEDSequenceInfo.currentSeqIndex &&
-            !isFirstTime) {
-            g_PBEngine.m_LEDSequenceInfo.stepStartTick = currentTick;
-        }
-        
-        // Calculate timing for current step
-        if (g_PBEngine.m_LEDSequenceInfo.currentSeqIndex >= 0 && 
-            g_PBEngine.m_LEDSequenceInfo.currentSeqIndex < g_PBEngine.m_LEDSequenceInfo.pLEDSequence->stepCount) {
+#endif // Raspberry Pi hardware output processing
 
-            const auto& currentStep = g_PBEngine.m_LEDSequenceInfo.pLEDSequence->steps[g_PBEngine.m_LEDSequenceInfo.currentSeqIndex];
-            unsigned long elapsedStepTime = currentTick - g_PBEngine.m_LEDSequenceInfo.stepStartTick;
-            unsigned long totalStepDuration = currentStep.onDurationMS + currentStep.offDurationMS;
-            
-            // Check if it's time to advance to the next step
-            if (elapsedStepTime >= totalStepDuration) {
-                shouldAdvanceSequence = true;
-                nextSeqIndex = g_PBEngine.m_LEDSequenceInfo.currentSeqIndex + g_PBEngine.m_LEDSequenceInfo.indexStep;
-            }
-        }
-        
-        // Stage LED values if: the sequence index has changed, OR this is the first time, OR previousSeqIndex == -1
-        if (g_PBEngine.m_LEDSequenceInfo.previousSeqIndex != g_PBEngine.m_LEDSequenceInfo.currentSeqIndex ||
-            g_PBEngine.m_LEDSequenceInfo.previousSeqIndex == -1 ||
-            isFirstTime) {
-            
-            // Stage current sequence values to LED chips
-            if (g_PBEngine.m_LEDSequenceInfo.currentSeqIndex >= 0 && 
-                g_PBEngine.m_LEDSequenceInfo.currentSeqIndex < g_PBEngine.m_LEDSequenceInfo.pLEDSequence->stepCount) {
-                const auto& currentStep = g_PBEngine.m_LEDSequenceInfo.pLEDSequence->steps[g_PBEngine.m_LEDSequenceInfo.currentSeqIndex];
-                
-                for (int chipIndex = 0; chipIndex < g_PBEngine.m_numLEDChips; chipIndex++) {
-                    // Get the active LED mask for this chip
-                    uint16_t activeMask = g_PBEngine.m_LEDSequenceInfo.activeLEDMask[chipIndex];
-                    
-                    // Get the LED bits from the sequence step for this chip
-                    uint16_t ledBits = currentStep.LEDOnBits[chipIndex];
-                        
-                    // Stage individual LEDs based on the sequence bits, but only for active pins
-                    for (int ledPin = 0; ledPin < 16; ledPin++) {
-                        if (activeMask & (1 << ledPin)) {
-                            LEDState state = (ledBits & (1 << ledPin)) ? LEDOn : LEDOff;
-                            g_PBEngine.m_LEDChip[chipIndex].StageLEDControl(false, ledPin, state);
-                            
-                            // Update lastState for this LED in the output definition
-                            for (size_t i = 0; i < NUM_OUTPUTS; i++) {
-                                if (g_outputDef[i].boardType == PB_LED && 
-                                    g_outputDef[i].boardIndex == chipIndex && 
-                                    g_outputDef[i].pin == ledPin) {
-                                    g_outputDef[i].lastState = (state == LEDOn) ? PB_ON : PB_OFF;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            
-            // Update previous sequence index to avoid redundant programming
-            g_PBEngine.m_LEDSequenceInfo.previousSeqIndex = g_PBEngine.m_LEDSequenceInfo.currentSeqIndex;
-        }
-        
-        // Advance sequence index if timing indicates we should
-        if (shouldAdvanceSequence) {
-            g_PBEngine.m_LEDSequenceInfo.currentSeqIndex = nextSeqIndex;
-            g_PBEngine.m_LEDSequenceInfo.stepStartTick = currentTick; // Reset step timer
-            
-            // Handle sequence boundaries and loop modes
-            HandleLEDSequenceBoundaries();
-        }
-    }
-}
-
-// Handle LED sequence boundary conditions and loop modes
-void HandleLEDSequenceBoundaries() {
-    unsigned long currentTick = g_PBEngine.GetTickCountGfx();
-    
-    if (g_PBEngine.m_LEDSequenceInfo.currentSeqIndex >= g_PBEngine.m_LEDSequenceInfo.pLEDSequence->stepCount) {
-        switch (g_PBEngine.m_LEDSequenceInfo.loopMode) {
-            case PB_NOLOOP:
-                // End sequence
-                EndLEDSequence();
-                break;
-            case PB_LOOP:
-                g_PBEngine.m_LEDSequenceInfo.currentSeqIndex = 0;
-                g_PBEngine.m_LEDSequenceInfo.sequenceStartTick = currentTick;
-                g_PBEngine.m_LEDSequenceInfo.stepStartTick = currentTick; // Reset step timer
-                break;
-            case PB_PINGPONG:
-            case PB_PINGPONGLOOP:
-                g_PBEngine.m_LEDSequenceInfo.indexStep = -1;
-                g_PBEngine.m_LEDSequenceInfo.currentSeqIndex = g_PBEngine.m_LEDSequenceInfo.pLEDSequence->stepCount - 2;
-                g_PBEngine.m_LEDSequenceInfo.stepStartTick = currentTick; // Reset step timer
-                break;
-        }
-    } else if (g_PBEngine.m_LEDSequenceInfo.currentSeqIndex < 0) {
-        switch (g_PBEngine.m_LEDSequenceInfo.loopMode) {
-            case PB_NOLOOP:
-            case PB_PINGPONG:
-                // End sequence
-                EndLEDSequence();
-                break;
-            case PB_LOOP:
-                g_PBEngine.m_LEDSequenceInfo.currentSeqIndex = 0;
-                g_PBEngine.m_LEDSequenceInfo.indexStep = 1;
-                g_PBEngine.m_LEDSequenceInfo.sequenceStartTick = currentTick;
-                g_PBEngine.m_LEDSequenceInfo.stepStartTick = currentTick; // Reset step timer
-                break;
-            case PB_PINGPONGLOOP:
-                g_PBEngine.m_LEDSequenceInfo.currentSeqIndex = 1;
-                g_PBEngine.m_LEDSequenceInfo.indexStep = 1;
-                g_PBEngine.m_LEDSequenceInfo.sequenceStartTick = currentTick;
-                g_PBEngine.m_LEDSequenceInfo.stepStartTick = currentTick; // Reset step timer
-                break;
-        }
-    }
-}
-
-// End LED sequence and restore saved values
-void EndLEDSequence() {
-    g_PBEngine.m_LEDSequenceInfo.sequenceEnabled = false;
-    
-    // Don't send staged values here - we want to restore first, then let deferred 
-    // messages overwrite, then send everything together
-    // SendAllStagedLED();  // REMOVED - was causing issues with deferred message processing
-    
-    // Before restoration, sync m_ledControl with current hardware state to ensure we have
-    // a clean baseline for restoration and deferred message processing
-    for (int chipIndex = 0; chipIndex < g_PBEngine.m_numLEDChips; chipIndex++) {
-        for (int regIndex = 0; regIndex < 4; regIndex++) {
-            g_PBEngine.m_LEDChip[chipIndex].SyncStagedWithHardware(regIndex);
-        }
-    }
-    
-    // Restore saved LED values only for pins that were in the active mask
-    for (int chipIndex = 0; chipIndex < g_PBEngine.m_numLEDChips; chipIndex++) {
-        uint16_t activeMask = g_PBEngine.m_LEDSequenceInfo.activeLEDMask[chipIndex];
-        for (int ledPin = 0; ledPin < 16; ledPin++) {
-            if (activeMask & (1 << ledPin)) {
-                // Calculate which register this pin corresponds to
-                int regIndex = ledPin / 4;  // Each register controls 4 pins (2 bits per pin)
-                
-                // Get the saved register value and convert to LEDState using helper function
-                uint8_t savedRegValue = g_PBEngine.m_LEDSequenceInfo.previousLEDValues[chipIndex][regIndex];
-                LEDState state = g_PBEngine.m_LEDChip[chipIndex].GetLEDStateFromVal(savedRegValue, ledPin);
-                g_PBEngine.m_LEDChip[chipIndex].StageLEDControl(false, ledPin, state);
-                
-                // Update lastState for this LED in the output definition
-                for (size_t i = 0; i < NUM_OUTPUTS; i++) {
-                    if (g_outputDef[i].boardType == PB_LED && 
-                        g_outputDef[i].boardIndex == chipIndex && 
-                        g_outputDef[i].pin == ledPin) {
-                        g_outputDef[i].lastState = (state == LEDOn) ? PB_ON : PB_OFF;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    
-    // Send restored values to hardware so that m_currentControl matches m_ledControl
-    // This ensures deferred messages will properly detect changes and set staged flags
-    SendAllStagedLED();
-
-    // Process deferred LED queue immediately after restoring state
-    // This ensures deferred messages overwrite restored values before sending to hardware
-    ProcessDeferredLEDQueue();
-}
-
-// Process deferred LED messages when sequence is not active
-void ProcessDeferredLEDQueue() {
-    while (!g_PBEngine.m_deferredQueue.empty()) {
-        stOutputMessage deferredMessage = g_PBEngine.m_deferredQueue.front();
-        g_PBEngine.m_deferredQueue.pop();
-        
-        // Fix the options pointer to point to our copied data
-        if (deferredMessage.hasOptions) {
-            deferredMessage.options = &deferredMessage.optionsCopy;
-        }
-        
-        // Find the output definition
-        int outputDefIndex = FindOutputDefIndex(deferredMessage.outputId);
-        
-        if (outputDefIndex != -1) {
-            stOutputDef& outputDef = g_outputDef[outputDefIndex];
-            
-            if (outputDef.boardType == PB_LED) {
-                // Use existing processing functions to avoid code duplication
-                if (deferredMessage.outputMsg == PB_OMSG_LEDCFG_GROUPDIM || 
-                    deferredMessage.outputMsg == PB_OMSG_LEDCFG_GROUPBLINK) {
-                    // Use ProcessLEDConfigMessage for config messages
-                    ProcessLEDConfigMessage(deferredMessage, outputDef);
-                }
-                else if (deferredMessage.outputMsg == PB_OMSG_LED || 
-                         deferredMessage.outputMsg == PB_OMSG_LEDSET_BRIGHTNESS) {
-                    // Use ProcessLEDOutputMessage with skipSequenceCheck=true for deferred messages
-                    ProcessLEDOutputMessage(deferredMessage, outputDef, true);
-                }
-            }
-        }
-    }
-}
-
-//==============================================================================
-// NeoPixel Output Processing Functions
-//==============================================================================
+// NeoPixel output processing is shared by hardware and simulator builds.
 
 // Helper function to send all staged NeoPixel outputs to hardware
 void SendAllStagedNeoPixels() {
@@ -1194,31 +1547,22 @@ void ProcessNeoPixelOutputMessage(const stOutputMessage& message, stOutputDef& o
         return;  // Driver not initialized
     }
     
-    // Check if NeoPixel sequence is active for this driver
-    if (g_PBEngine.m_NeoPixelSequenceMap.find(boardIndex) != g_PBEngine.m_NeoPixelSequenceMap.end()) {
-        if (g_PBEngine.m_NeoPixelSequenceMap[boardIndex].sequenceEnabled) {
-            // Sequence is active - ignore direct NeoPixel messages during sequence
-            return;
-        }
-    }
-    
     // Get RGB values from message options
     if (message.hasOptions) {
         uint8_t red = message.optionsCopy.neoPixelRed;
         uint8_t green = message.optionsCopy.neoPixelGreen;
         uint8_t blue = message.optionsCopy.neoPixelBlue;
-        uint8_t brightness = message.optionsCopy.brightness;
+        uint8_t brightness = static_cast<uint8_t>(message.optionsCopy.brightness);
         unsigned int neoPixelIndex = message.optionsCopy.neoPixelIndex;  // Get index from options
         
-        // Check if this is a single pixel operation (neoPixelIndex != ALLNEOPIXELS)
-        // or all pixels operation (neoPixelIndex == ALLNEOPIXELS)
-        if (neoPixelIndex != ALLNEOPIXELS) {
-            // Single pixel operation, index is already 0-based, use directly
-            g_PBEngine.m_NeoPixelDriverMap.at(boardIndex).StageNeoPixel(neoPixelIndex, red, green, blue, brightness);
-        } else {
-            // All pixels operation - stage all LEDs
-            // Note: brightness is stored in the node and applied during transmission
-            g_PBEngine.m_NeoPixelDriverMap.at(boardIndex).StageNeoPixelAll(red, green, blue, brightness);
+        PBLightChain* chain = NeoPixelLightChain(boardIndex);
+        const uint32_t value = NeoPixelArgb(red, green, blue, brightness);
+        if (neoPixelIndex == ALLNEOPIXELS) {
+            for (std::size_t i = 0; i < chain->Size(); ++i) chain->SetMode(i, value);
+        } else if (!chain->SetMode(neoPixelIndex, value)) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: NeoPixel chain " +
+                std::to_string(boardIndex) + " pixel " + std::to_string(neoPixelIndex) +
+                " is out of range");
         }
     }
     
@@ -1228,181 +1572,72 @@ void ProcessNeoPixelOutputMessage(const stOutputMessage& message, stOutputDef& o
 
 // Process NeoPixel sequence start/stop messages
 void ProcessNeoPixelSequenceMessage(const stOutputMessage& message) {
-    // Find the driver index from the outputId
-    // For NeoPixel sequences, get the boardIndex from the output def using outputId as index (no bounds check needed)
-    int driverIndex = 0;  // Default to first driver
-    
-    if (g_outputDef[message.outputId].boardType == PB_NEOPIXEL) {
-        driverIndex = g_outputDef[message.outputId].boardIndex;
+    if (message.outputId >= NUM_OUTPUTS || g_outputDef[message.outputId].boardType != PB_NEOPIXEL) {
+        g_PBEngine.pbeSendConsole("RasPin: ERROR: NeoPixel sequence references an invalid output");
+        return;
     }
+    const int driverIndex = g_outputDef[message.outputId].boardIndex;
     
     // Check if driver exists
     if (g_PBEngine.m_NeoPixelDriverMap.find(driverIndex) == g_PBEngine.m_NeoPixelDriverMap.end()) {
         return;  // Driver not initialized
     }
     
-    if (message.outputState == PB_ON && message.options != nullptr && 
-        message.options->setNeoPixelSequence != nullptr) {
-        // Start NeoPixel sequence mode
-        unsigned long currentTick = g_PBEngine.GetTickCountGfx();
-        
-        // Initialize sequence info if not exists
-        if (g_PBEngine.m_NeoPixelSequenceMap.find(driverIndex) == g_PBEngine.m_NeoPixelSequenceMap.end()) {
-            g_PBEngine.m_NeoPixelSequenceMap[driverIndex] = stNeoPixelSequenceInfo();
+    if (message.outputState == PB_ON) {
+        if (message.options == nullptr || message.options->setNeoPixelSequence == nullptr ||
+            message.options->setNeoPixelSequence->steps == nullptr ||
+            message.options->setNeoPixelSequence->stepCount <= 0 ||
+            message.options->loopMode < PB_NOLOOP || message.options->loopMode > PB_PINGPONGLOOP) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid NeoPixel sequence for chain " +
+                                     std::to_string(driverIndex));
+            return;
         }
-        
-        g_PBEngine.m_NeoPixelSequenceMap[driverIndex].sequenceEnabled = true;
-        g_PBEngine.m_NeoPixelSequenceMap[driverIndex].firstTime = true;
-        g_PBEngine.m_NeoPixelSequenceMap[driverIndex].sequenceStartTick = currentTick;
-        g_PBEngine.m_NeoPixelSequenceMap[driverIndex].stepStartTick = currentTick;
-        g_PBEngine.m_NeoPixelSequenceMap[driverIndex].currentSeqIndex = 0;
-        g_PBEngine.m_NeoPixelSequenceMap[driverIndex].previousSeqIndex = -1;
-        g_PBEngine.m_NeoPixelSequenceMap[driverIndex].indexStep = 1;
-        g_PBEngine.m_NeoPixelSequenceMap[driverIndex].loopMode = message.options->loopMode;
-        g_PBEngine.m_NeoPixelSequenceMap[driverIndex].pNeoPixelSequence = 
-            const_cast<NeoPixelSequence*>(message.options->setNeoPixelSequence);
-        g_PBEngine.m_NeoPixelSequenceMap[driverIndex].driverIndex = driverIndex;
+        const NeoPixelSequence& sequence = *message.options->setNeoPixelSequence;
+        for (int i = 0; i < sequence.stepCount; ++i) {
+            if (sequence.steps[i].nodeArray == nullptr || sequence.steps[i].onDurationMS == 0) {
+                g_PBEngine.pbeSendConsole("RasPin: ERROR: Invalid step " + std::to_string(i) +
+                                         " in NeoPixel sequence for chain " + std::to_string(driverIndex));
+                return;
+            }
+        }
+        PBLightChain* chain = NeoPixelLightChain(driverIndex);
+        std::vector<PBLightAnimationStep> steps;
+        steps.reserve(static_cast<std::size_t>(sequence.stepCount));
+        for (int step = 0; step < sequence.stepCount; ++step) {
+            const stNeoPixelSequence& source = sequence.steps[step];
+            PBLightAnimationStep converted;
+            converted.durationMs = source.onDurationMS;
+            converted.values.reserve(chain->Size());
+            for (std::size_t i = 0; i < chain->Size(); ++i) {
+                const stNeoPixelNode& node = source.nodeArray[i];
+                const uint8_t brightness = static_cast<uint8_t>(
+                    (node.stagedBrightness * source.brightness) / 255);
+                converted.values.push_back({i, NeoPixelArgb(
+                    node.stagedRed, node.stagedGreen, node.stagedBlue, brightness)});
+            }
+            steps.push_back(std::move(converted));
+        }
+        PBLightLoopMode mode = PBLightLoopMode::Once;
+        switch (message.options->loopMode) {
+            case PB_NOLOOP: break;
+            case PB_LOOP: mode = PBLightLoopMode::Loop; break;
+            case PB_PINGPONG: mode = PBLightLoopMode::PingPong; break;
+            case PB_PINGPONGLOOP: mode = PBLightLoopMode::PingPongLoop; break;
+        }
+        std::string error;
+        if (!chain->StartSequence(steps, mode,
+                                  static_cast<uint32_t>(g_PBEngine.GetTickCountGfx()), error)) {
+            g_PBEngine.pbeSendConsole("RasPin: ERROR: NeoPixel chain " +
+                                     std::to_string(driverIndex) + ": " + error);
+            return;
+        }
+        stNeoPixelSequenceInfo& info = g_PBEngine.m_NeoPixelSequenceMap[driverIndex];
+        info.sequenceEnabled = true;
+        info.loopMode = message.options->loopMode;
+        info.driverIndex = driverIndex;
     } else {
         // Stop NeoPixel sequence mode
         EndNeoPixelSequence(driverIndex);
-    }
-}
-
-// Process active NeoPixel sequence progression and loop handling
-void ProcessActiveNeoPixelSequence(int driverIndex) {
-    // Check if driver and sequence exist
-    if (g_PBEngine.m_NeoPixelDriverMap.find(driverIndex) == g_PBEngine.m_NeoPixelDriverMap.end() ||
-        g_PBEngine.m_NeoPixelSequenceMap.find(driverIndex) == g_PBEngine.m_NeoPixelSequenceMap.end()) {
-        return;
-    }
-    
-    stNeoPixelSequenceInfo& seqInfo = g_PBEngine.m_NeoPixelSequenceMap[driverIndex];
-    
-    if (!seqInfo.sequenceEnabled || seqInfo.pNeoPixelSequence == nullptr || 
-        seqInfo.pNeoPixelSequence->stepCount <= 0) {
-        return;
-    }
-    
-    unsigned long currentTick = g_PBEngine.GetTickCountGfx();
-    int nextSeqIndex = seqInfo.currentSeqIndex;
-    bool shouldAdvanceSequence = false;
-    bool isFirstTime = seqInfo.firstTime;
-    
-    // On first time through, reset the step start tick
-    if (isFirstTime) {
-        seqInfo.stepStartTick = currentTick;
-        seqInfo.firstTime = false;
-    }
-    
-    // Initialize step timing when index changes (but not on firstTime)
-    if (seqInfo.previousSeqIndex != seqInfo.currentSeqIndex && !isFirstTime) {
-        seqInfo.stepStartTick = currentTick;
-    }
-    
-    // Calculate timing for current step
-    if (seqInfo.currentSeqIndex >= 0 && seqInfo.currentSeqIndex < seqInfo.pNeoPixelSequence->stepCount) {
-        const auto& currentStep = seqInfo.pNeoPixelSequence->steps[seqInfo.currentSeqIndex];
-        unsigned long elapsedStepTime = currentTick - seqInfo.stepStartTick;
-        
-        // Check if it's time to advance to the next step
-        if (elapsedStepTime >= currentStep.onDurationMS) {
-            shouldAdvanceSequence = true;
-            nextSeqIndex = seqInfo.currentSeqIndex + seqInfo.indexStep;
-        }
-    }
-    
-    // Stage NeoPixel values if the sequence index has changed or this is the first time
-    if (seqInfo.previousSeqIndex != seqInfo.currentSeqIndex || 
-        seqInfo.previousSeqIndex == -1 || isFirstTime) {
-        
-        if (seqInfo.currentSeqIndex >= 0 && seqInfo.currentSeqIndex < seqInfo.pNeoPixelSequence->stepCount) {
-            const auto& currentStep = seqInfo.pNeoPixelSequence->steps[seqInfo.currentSeqIndex];
-            
-            // Stage the entire array for this step
-            if (currentStep.nodeArray != nullptr) {
-                // If step has a brightness value (not 255), apply it to override node brightness
-                // Otherwise use the brightness stored in each node
-                if (currentStep.brightness < 255) {
-                    // Apply step brightness as a scaling factor to all LEDs
-                    unsigned int numLEDs = g_PBEngine.m_NeoPixelDriverMap.at(driverIndex).GetNumLEDs();
-                    for (unsigned int i = 0; i < numLEDs; i++) {
-                        uint8_t scaledBrightness = (currentStep.nodeArray[i].stagedBrightness * currentStep.brightness) / 255;
-                        g_PBEngine.m_NeoPixelDriverMap.at(driverIndex).StageNeoPixel(
-                            i,
-                            currentStep.nodeArray[i].stagedRed,
-                            currentStep.nodeArray[i].stagedGreen,
-                            currentStep.nodeArray[i].stagedBlue,
-                            scaledBrightness
-                        );
-                    }
-                } else {
-                    // Use node brightness as-is
-                    g_PBEngine.m_NeoPixelDriverMap.at(driverIndex).StageNeoPixelArray(
-                        currentStep.nodeArray,
-                        g_PBEngine.m_NeoPixelDriverMap.at(driverIndex).GetNumLEDs()
-                    );
-                }
-            }
-        }
-        
-        seqInfo.previousSeqIndex = seqInfo.currentSeqIndex;
-    }
-    
-    // Advance sequence index if timing indicates we should
-    if (shouldAdvanceSequence) {
-        seqInfo.currentSeqIndex = nextSeqIndex;
-        seqInfo.stepStartTick = currentTick;
-        
-        // Handle sequence boundaries and loop modes
-        HandleNeoPixelSequenceBoundaries(driverIndex);
-    }
-}
-
-// Handle NeoPixel sequence boundary conditions and loop modes
-void HandleNeoPixelSequenceBoundaries(int driverIndex) {
-    if (g_PBEngine.m_NeoPixelSequenceMap.find(driverIndex) == g_PBEngine.m_NeoPixelSequenceMap.end()) {
-        return;
-    }
-    
-    stNeoPixelSequenceInfo& seqInfo = g_PBEngine.m_NeoPixelSequenceMap[driverIndex];
-    unsigned long currentTick = g_PBEngine.GetTickCountGfx();
-    
-    if (seqInfo.currentSeqIndex >= seqInfo.pNeoPixelSequence->stepCount) {
-        switch (seqInfo.loopMode) {
-            case PB_NOLOOP:
-                // End sequence
-                EndNeoPixelSequence(driverIndex);
-                break;
-            case PB_LOOP:
-                seqInfo.currentSeqIndex = 0;
-                seqInfo.sequenceStartTick = currentTick;
-                seqInfo.stepStartTick = currentTick;
-                break;
-            case PB_PINGPONG:
-            case PB_PINGPONGLOOP:
-                seqInfo.indexStep = -1;
-                seqInfo.currentSeqIndex = seqInfo.pNeoPixelSequence->stepCount - 2;
-                if (seqInfo.currentSeqIndex < 0) seqInfo.currentSeqIndex = 0;
-                seqInfo.stepStartTick = currentTick;
-                break;
-        }
-    } else if (seqInfo.currentSeqIndex < 0) {
-        switch (seqInfo.loopMode) {
-            case PB_PINGPONG:
-                // End sequence
-                EndNeoPixelSequence(driverIndex);
-                break;
-            case PB_PINGPONGLOOP:
-                seqInfo.indexStep = 1;
-                seqInfo.currentSeqIndex = 1;
-                seqInfo.sequenceStartTick = currentTick;
-                seqInfo.stepStartTick = currentTick;
-                break;
-            default:
-                // Should not reach here
-                EndNeoPixelSequence(driverIndex);
-                break;
-        }
     }
 }
 
@@ -1411,8 +1646,11 @@ void EndNeoPixelSequence(int driverIndex) {
     if (g_PBEngine.m_NeoPixelSequenceMap.find(driverIndex) != g_PBEngine.m_NeoPixelSequenceMap.end()) {
         g_PBEngine.m_NeoPixelSequenceMap[driverIndex].sequenceEnabled = false;
     }
+    auto chain = g_neoPixelLightChains.find(driverIndex);
+    if (chain != g_neoPixelLightChains.end()) chain->second.StopSequence();
 }
 
+#if defined(EXE_MODE_RASPI) && defined(ENABLE_PINBALL_HARDWARE)
 // Overall IO processing - putting this in one function allows for easier timing control and to process all at once
 bool PBProcessIO() {
 

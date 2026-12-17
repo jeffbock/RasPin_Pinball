@@ -59,13 +59,11 @@
 // Version Information
 #define PB_VERSION_MAJOR 0
 #define PB_VERSION_MINOR 5  
-#define PB_VERSION_BUILD 1324
+#define PB_VERSION_BUILD 1325
 
 // This must be set to whatever actual screen size is being use for Rasbeery Pi
 #define PB_SCREENWIDTH 1920
 #define PB_SCREENHEIGHT 1080
-
-#define MAX_DEFERRED_LED_QUEUE  100  // Maximum size of the deferred LED message queue
 
 // FPS limit for the game rendering
 #define PB_FPSLIMIT 30
@@ -111,27 +109,22 @@ bool PBLinuxSimInput(const std::string& character, PBPinState inputState, stInpu
 bool PBProcessInput();
 bool PBProcessOutput();
 bool PBProcessIO();
+bool PBSetLightChainUpdateInterval(PBBoardType type, unsigned int boardIndex, uint32_t intervalMs);
+
+void SendAllStagedNeoPixels();
+void ProcessNeoPixelSequenceMessage(const stOutputMessage& message);
+void ProcessNeoPixelOutputMessage(const stOutputMessage& message, stOutputDef& outputDef);
+void EndNeoPixelSequence(int driverIndex);
 
 #ifdef ENABLE_PINBALL_HARDWARE
 // Output processing utility functions - Used only in hardware mode
 int FindOutputDefIndex(unsigned int outputId);
 void SendAllStagedIO();
 void SendAllStagedLED();
-void SendAllStagedNeoPixels();
-void ProcessLEDSequenceMessage(const stOutputMessage& message);
-void ProcessNeoPixelSequenceMessage(const stOutputMessage& message);
 void ProcessIOOutputMessage(const stOutputMessage& message, stOutputDef& outputDef);
-void ProcessLEDOutputMessage(const stOutputMessage& message, stOutputDef& outputDef, bool skipSequenceCheck = false);
-void ProcessNeoPixelOutputMessage(const stOutputMessage& message, stOutputDef& outputDef);
+void ProcessLEDOutputMessage(const stOutputMessage& message, stOutputDef& outputDef);
 void ProcessLEDConfigMessage(const stOutputMessage& message, stOutputDef& outputDef);
 void ProcessActivePulseOutputs();
-void ProcessActiveLEDSequence();
-void ProcessActiveNeoPixelSequence(int driverIndex);
-void HandleLEDSequenceBoundaries();
-void HandleNeoPixelSequenceBoundaries(int driverIndex);
-void EndLEDSequence();
-void EndNeoPixelSequence(int driverIndex);
-void ProcessDeferredLEDQueue();
 #endif
 
 #endif // Pinball_h
