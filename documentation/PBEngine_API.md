@@ -123,6 +123,11 @@ void SendOutputMsg(PBOutputMsg outputMsg, unsigned int outputId,
 - `PB_OMSG_LEDCFG_GROUPDIM` - Configure group dimming
 - `PB_OMSG_LEDCFG_GROUPBLINK` - Configure group blinking
 - `PB_OMSG_LED_SEQUENCE` - Start/stop LED sequence
+- `PB_OMSG_NEOPIXEL` / `PB_OMSG_NEOPIXEL_SEQUENCE` - Control a NeoPixel chain or its legacy sequence
+- `PB_OMSG_LIGHT_ANIMATION` - Start or stop a generated light animation
+- `PB_OMSG_LIGHT_PRESET`, `PB_OMSG_LIGHT_SET`, `PB_OMSG_LIGHT_BLINK` - Apply shared light state
+
+See [LED Control API](LED_Control_API.md) for configuration and usage.
 
 **Example - Fire a Solenoid:**
 ```cpp

@@ -58,6 +58,44 @@
 
         {
             "type": "shell",
+            "label": "Generate NeoPixel Header",
+            "command": "python",
+            "args": ["scripts/generate_neopixel_header.py"],
+            "dependsOn": "Generate IO Header",
+            "group": "build",
+            "presentation": {
+                "echo": true,
+                "reveal": "silent",
+                "focus": false,
+                "panel": "shared"
+            },
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "detail": "Generate NeoPixel definitions from the optional configuration"
+        },
+
+        {
+            "type": "shell",
+            "label": "Generate Light Animations",
+            "command": "python",
+            "args": ["scripts/generate_light_animations.py"],
+            "dependsOn": "Generate NeoPixel Header",
+            "group": "build",
+            "presentation": {
+                "echo": true,
+                "reveal": "silent",
+                "focus": false,
+                "panel": "shared"
+            },
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "detail": "Generate light animation and preset definitions"
+        },
+
+        {
+            "type": "shell",
             "label": "Generate State Map",
             "command": "python",
             "args": ["scripts/generate_state_map.py"],
@@ -152,7 +190,7 @@
             "type": "cppbuild",
             "label": "Windows: Full Pinball Build (Debug)",
             "command": "cl.exe",
-            "dependsOn": ["Generate IO Header", "Windows: Copy Runtime DLLs"],
+            "dependsOn": ["Generate Light Animations", "Windows: Copy Runtime DLLs"],
             "dependsOrder": "parallel",
             "args": [
                 "/Zi",
@@ -171,6 +209,7 @@
                 "${workspaceFolder}/src/system/PBDebounce.cpp",
                 "${workspaceFolder}/src/user/PBDevice.cpp",
                 "${workspaceFolder}/src/system/Pinball_IO.cpp",
+                "${workspaceFolder}/src/system/PBLighting.cpp",
                 "${workspaceFolder}/src/system/Pinball_Table.cpp",
                 "${workspaceFolder}/src/user/tablemodes/Pinball_Table_ModeInit.cpp",
                 "${workspaceFolder}/src/user/tablemodes/Pinball_Table_ModeStart.cpp",
@@ -236,7 +275,7 @@
             "type": "cppbuild",
             "label": "Raspberry Pi: Full Pinball Build (Debug)",
             "command": "/usr/bin/g++",
-            "dependsOn": "Generate IO Header",
+            "dependsOn": "Generate Light Animations",
             "args": [
                 "-g",
                 "-DEXE_MODE_RASPI",
@@ -251,6 +290,7 @@
                 "${workspaceFolder}/src/system/PBDebounce.cpp",
                 "${workspaceFolder}/src/user/PBDevice.cpp",
                 "${workspaceFolder}/src/system/Pinball_IO.cpp",
+                "${workspaceFolder}/src/system/PBLighting.cpp",
                 "${workspaceFolder}/src/system/Pinball_Table.cpp",
                 "${workspaceFolder}/src/user/tablemodes/Pinball_Table_ModeInit.cpp",
                 "${workspaceFolder}/src/user/tablemodes/Pinball_Table_ModeStart.cpp",
@@ -309,7 +349,7 @@
             "type": "cppbuild",
             "label": "DebianOS: Full Pinball Build (Debug)",
             "command": "/usr/bin/g++",
-            "dependsOn": "Generate IO Header",
+            "dependsOn": "Generate Light Animations",
             "args": [
                 "-g",
                 "-DEXE_MODE_DEBIAN",
@@ -324,6 +364,7 @@
                 "${workspaceFolder}/src/system/PBDebounce.cpp",
                 "${workspaceFolder}/src/user/PBDevice.cpp",
                 "${workspaceFolder}/src/system/Pinball_IO.cpp",
+                "${workspaceFolder}/src/system/PBLighting.cpp",
                 "${workspaceFolder}/src/system/Pinball_Table.cpp",
                 "${workspaceFolder}/src/user/tablemodes/Pinball_Table_ModeInit.cpp",
                 "${workspaceFolder}/src/user/tablemodes/Pinball_Table_ModeStart.cpp",
@@ -629,7 +670,7 @@
             "type": "cppbuild",
             "label": "Windows: Full Pinball Build (Release)",
             "command": "cl.exe",
-            "dependsOn": ["Generate IO Header", "Windows: Copy Runtime DLLs"],
+            "dependsOn": ["Generate Light Animations", "Windows: Copy Runtime DLLs"],
             "dependsOrder": "parallel",
             "args": [
                 "/O2",                    // Maximum optimization
@@ -652,6 +693,7 @@
                 "${workspaceFolder}/src/system/PBDebounce.cpp",
                 "${workspaceFolder}/src/user/PBDevice.cpp",
                 "${workspaceFolder}/src/system/Pinball_IO.cpp",
+                "${workspaceFolder}/src/system/PBLighting.cpp",
                 "${workspaceFolder}/src/system/Pinball_Table.cpp",
                 "${workspaceFolder}/src/user/tablemodes/Pinball_Table_ModeInit.cpp",
                 "${workspaceFolder}/src/user/tablemodes/Pinball_Table_ModeStart.cpp",
@@ -720,7 +762,7 @@
             "type": "cppbuild",
             "label": "Raspberry Pi: Full Pinball Build (Release)",
             "command": "/usr/bin/g++",
-            "dependsOn": "Generate IO Header",
+            "dependsOn": "Generate Light Animations",
             "args": [
                 "-O3",                    // Maximum optimization
                 "-march=native",          // Optimize for target CPU
@@ -741,6 +783,7 @@
                 "${workspaceFolder}/src/system/PBDebounce.cpp",
                 "${workspaceFolder}/src/user/PBDevice.cpp",
                 "${workspaceFolder}/src/system/Pinball_IO.cpp",
+                "${workspaceFolder}/src/system/PBLighting.cpp",
                 "${workspaceFolder}/src/system/Pinball_Table.cpp",
                 "${workspaceFolder}/src/user/tablemodes/Pinball_Table_ModeInit.cpp",
                 "${workspaceFolder}/src/user/tablemodes/Pinball_Table_ModeStart.cpp",

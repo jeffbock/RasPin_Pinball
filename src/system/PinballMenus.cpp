@@ -32,8 +32,9 @@ std::map<unsigned int, std::string> g_settingsMenu = {
 
 std::map<unsigned int, std::string> g_diagnosticsMenu = {
     {0, "Test Input/Output"},
-    {1, "Run Benchmark"},
-    {2, "I/O Overlay: "},
-    {3, "Show FPS: "},
-    {4, "Show Console"}
+    {1, "Light Test"},
+    {2, "Run Benchmark"},
+    {3, "I/O Overlay: "},
+    {4, "Show FPS: "},
+    {5, "Show Console"}
 };

@@ -35,6 +35,7 @@ class pbdHopperEjector;
 #include <chrono>
 #include <string>
 #include <array>
+#include <climits>
 #include <random>
 
 // Hardware configuration defines
@@ -44,9 +45,8 @@ class pbdHopperEjector;
 #define MAX_IO_CHIPS    8
 #define MAX_LED_CHIPS   15
 
-// NeoPixel configuration - LED count for each driver index
-// Index corresponds to boardIndex in g_outputDef. Set to 0 for unused indices.
-constexpr unsigned int g_NeoPixelSize[] = {30,1};  // Driver 0: 30 LEDs, Driver 1: 1 LED
+// Generated pixel IDs and chain sizes, indexed by NeoPixel boardIndex.
+#include "neopixel_defs_generated.h"
 
 // Calculate SPI buffer sizes: each LED is 3 bytes (GRB), each byte needs 4 SPI bytes
 // Total: numLEDs * 3 * 4 bytes
@@ -93,7 +93,8 @@ enum PBMainState {
     PB_DIAGNOSTICS = 7,
     PB_TESTSANDBOX = 8,
     PB_SIMPLEFLIPMODE = 9,
-    PB_HIGHSCORES = 10
+    PB_HIGHSCORES = 10,
+    PB_LIGHTTEST = 11
 };
 
 enum PBTestModeState{ 
@@ -122,6 +123,10 @@ enum class PBTableState;
 // Structure forward declarations and type definitions
 struct stLEDSequence;
 struct stNeoPixelSequence;
+struct PBGeneratedLightAnimation;
+struct PBGeneratedLightPreset;
+constexpr unsigned int PB_ALL_LIGHTS = UINT_MAX;
+constexpr unsigned int PB_OUTPUT_LIGHT = UINT_MAX - 1;
 
 // LED Sequence data structure - compile-time friendly
 struct stLEDSequenceData {
@@ -149,17 +154,22 @@ struct stInputMessage {
 
 // Output message structures
 struct stOutputOptions {
-    unsigned int onBlinkMS;
-    unsigned int offBlinkMS;
-    unsigned int brightness;
-    PBSequenceLoopMode loopMode;
-    uint16_t activeLEDMask[MAX_LED_CHIPS];
-    const LEDSequence *setLEDSequence;
-    const NeoPixelSequence *setNeoPixelSequence;  // For NeoPixel sequences
-    uint8_t neoPixelRed;                          // Red channel for single NeoPixel LED (0-255)
-    uint8_t neoPixelGreen;                        // Green channel for single NeoPixel LED (0-255)
-    uint8_t neoPixelBlue;                         // Blue channel for single NeoPixel LED (0-255)
-    unsigned int neoPixelIndex;                   // Index of specific pixel in chain (0=all, 1+=specific pixel)
+    unsigned int onBlinkMS = 0;
+    unsigned int offBlinkMS = 0;
+    unsigned int brightness = 255;
+    PBSequenceLoopMode loopMode = PB_NOLOOP;
+    uint16_t activeLEDMask[MAX_LED_CHIPS] = {};
+    const LEDSequence *setLEDSequence = nullptr;
+    const NeoPixelSequence *setNeoPixelSequence = nullptr;
+    const PBGeneratedLightAnimation* setLightAnimation = nullptr;
+    const PBGeneratedLightPreset* setLightPreset = nullptr;
+    unsigned int lightId = 0;
+    uint32_t lightMain = 0xff000000u;
+    uint32_t lightAlternate = 0xff000000u;
+    uint8_t neoPixelRed = 0;
+    uint8_t neoPixelGreen = 0;
+    uint8_t neoPixelBlue = 0;
+    unsigned int neoPixelIndex = ALLNEOPIXELS;
 };
 
 struct stOutputMessage {
@@ -178,6 +188,8 @@ struct stOutputPulse {
     unsigned int onTimeMS;
     unsigned int offTimeMS;
     unsigned long startTickMS;
+    unsigned int lightIndex = ALLNEOPIXELS;
+    uint32_t lightArgb = 0xffffffffu;
 };
 
 // Timer structure for pbeSetTimer functionality
@@ -191,10 +203,6 @@ struct stTimerEntry {
 
 // Reserved timer ID for the watchdog timer
 #define WATCHDOGTIMER_ID 0
-
-// Timer ID for sandbox NeoPixel animation
-#define SANDBOX_NEOPIXEL_TIMER_ID 100
-#define SANDBOX_NEOPIXEL_TIMER_INTERVAL_MS 100
 
 // Timer ID for game-end "Game Over" display (10-second auto-return to start)
 #define GAMEEND_COMPLETE_TIMER_ID 200
@@ -212,17 +220,7 @@ struct stTimerEntry {
 #define CONSOLE_START_Y 42
 
 struct stLEDSequenceInfo {
-    bool sequenceEnabled;
-    bool firstTime;
-    PBSequenceLoopMode loopMode;              
-    unsigned long sequenceStartTick;
-    unsigned long stepStartTick;              // Track when current step started
-    int currentSeqIndex;                      // Changed to int to handle negative values
-    int previousSeqIndex;                     // Changed to int to handle negative values
-    int indexStep;
-    uint8_t previousLEDValues[MAX_LED_CHIPS][4];
-    uint16_t activeLEDMask[MAX_LED_CHIPS];
-    LEDSequence *pLEDSequence;
+    bool sequenceEnabled = false;
 };
 
 struct stLEDSequence {
@@ -312,6 +310,8 @@ public:
     // Functions to manage the game states (main and pinball game)
     void pbeUpdateState(stInputMessage inputMessage);
     void pbeUpdateGameState(stInputMessage inputMessage);
+    void pbeSetTableState(PBTableState state);
+    void pbeApplyLightPreset(const char* mode);
     void pbeForceUpdateState();
     PBMainState pbeGetMainState() { return m_mainState; }
 
@@ -356,6 +356,11 @@ public:
     void SendOutputMsg(PBOutputMsg outputMsg, unsigned int outputId, PBPinState outputState, bool usePulse, stOutputOptions* options = nullptr);
     void SendRGBMsg(unsigned int redId, unsigned int greenId, unsigned int blueId, PBLEDColor color, PBPinState outputState, bool usePulse, stOutputOptions* options = nullptr);
     void SendSeqMsg(const LEDSequence* sequence, const uint16_t* mask, PBSequenceLoopMode loopMode, PBPinState outputState);
+    void SendLightMsg(unsigned int chainOutputId, unsigned int lightId, uint32_t argb);
+    void SendOutputLightMsg(unsigned int outputId, uint32_t argb);
+    void SendLightBlinkMsg(unsigned int chainOutputId, unsigned int lightId,
+                           uint32_t mainArgb, uint32_t alternateArgb,
+                           unsigned int mainMs, unsigned int alternateMs);
     void SendNeoPixelAllMsg(unsigned int neoPixelId, uint8_t red, uint8_t green, uint8_t blue, uint8_t brightness = 255);
     void SendNeoPixelAllMsg(unsigned int neoPixelId, PBLEDColor color, uint8_t brightness = 255);
     void SendNeoPixelSingleMsg(unsigned int neoPixelId, unsigned int pixelIndex, uint8_t red, uint8_t green, uint8_t blue, uint8_t brightness = 255);
@@ -450,6 +455,7 @@ public:
     // Boot Screen variables
     unsigned int m_BootUpConsoleId, m_BootUpStarsId, m_BootUpStarsId2, m_BootUpStarsId3, m_BootUpStarsId4, m_BootUpTitleBarId;
     bool m_PassSelfTest, m_RestartBootUp;
+    bool m_lightAnimationsValid = false;
 
     // Start Menu Screen variables
     unsigned int m_StartMenuFontId, m_StartMenuSwordId, m_CurrentMenuItem;
@@ -459,6 +465,7 @@ public:
     PBTestModeState m_TestMode;
     bool m_LFON, m_RFON, m_LAON, m_RAON,  m_RestartTestMode;
     unsigned int m_CurrentOutputItem;
+    std::vector<unsigned int> m_testIOOutputs;
 
     // Settings screen / game variables
     unsigned int m_CurrentSettingsItem;
@@ -514,14 +521,6 @@ public:
     int   m_sandboxWingTestState;  // 0=static, 1..N=clip index 0..N-1
     float m_sandboxWingRotY;         // current Y rotation for animated model (degrees)
     
-    // NeoPixel animation variables for sandbox test
-    bool m_sandboxNeoPixelAnimActive;    // Animation is running
-    bool m_sandboxNeoPixelStepMode;      // True = step mode (manual), False = timer mode (automatic)
-    int m_sandboxNeoPixelPosition;       // Current position of the 3-pixel group (1-based)
-    bool m_sandboxNeoPixelMovingUp;      // True = moving up, False = moving down
-    int m_sandboxNeoPixelMaxPosition;    // Maximum position based on LED count
-    int m_sandboxNeoPixelAnimMode;       // 0=original step, 1=gradual fade, 2=sweep from ends
-
     // Simple Flip Mode screen variables
     bool m_RestartSimpleFlipMode;
     bool m_OverlayWasOnBeforeSimpleFlip;  // Track if overlay was already on when entering
@@ -545,7 +544,6 @@ public:
     std::map<unsigned int, stOutputPulse> m_outputPulseMap;
     stLEDSequenceInfo m_LEDSequenceInfo;
     std::map<int, stNeoPixelSequenceInfo> m_NeoPixelSequenceMap;  // Key: boardIndex
-    std::queue<stOutputMessage> m_deferredQueue;
     std::mutex m_deferredQMutex;
     std::vector<stTimerEntry> m_timerQueue;
     std::mutex m_timerQMutex;
@@ -720,8 +718,39 @@ public:
     int m_currentActiveText;
     int m_previousActiveText;
 private:
+    struct LightTestEffect {
+        const char* name;
+        void (PBEngine::*step)(unsigned int);
+        const PBGeneratedLightAnimation* generated = nullptr;
+    };
+    struct LightTestChain {
+        std::string name;
+        std::vector<unsigned int> outputs;
+        std::vector<LightTestEffect> effects;
+        unsigned int neoBoard = 0;
+        bool gpio = false;
+        unsigned int choice = 0;
+        bool neoPixel = false;
+    };
+    std::vector<LightTestChain> m_lightTestChains;
+    unsigned int m_lightTestSelection = 0;
+    unsigned int m_lightTestNamePage = 0;
+    const std::vector<LightTestEffect>& pbeLightTestEffects() const;
+    void pbeBeginLightTest();
+    void pbeBlackoutLightTest();
+    void pbeApplyLightTestChoice(LightTestChain& chain);
+    bool pbeRenderLightTest(unsigned long currentTick, unsigned long lastTick);
+    void pbeLightTestOriginal(unsigned int outputId);
+    void pbeLightTestFade(unsigned int outputId);
+    void pbeLightTestSweep(unsigned int outputId);
+    void pbeLightTestToggle(unsigned int outputId);
+    void pbeLightTestSplit(unsigned int outputId);
+    void pbeLightTestStrobe(unsigned int outputId);
+    void pbeLightTestSnake(unsigned int outputId);
 
     PBMainState m_mainState;
+    bool m_preGamePresetApplied = false;
+    bool m_tablePresetInitialized = false;
     std::mt19937 m_gameplayRandomGenerator;
     std::mt19937 m_visualRandomGenerator;
 
@@ -885,9 +914,6 @@ private:
     void pbeRenderPlayerScores(unsigned long currentTick, unsigned long lastTick, bool renderMainScore = true); // Render all player scores
     void pbeRenderStatusText(unsigned long currentTick, unsigned long lastTick); // Render status text with fade effects
     void pbeSetStatusText(int index, const std::string& text); // Set status text by index (0 or 1)
-    
-    // Sandbox NeoPixel helper functions
-    void sandboxNeoPixelStep(); // Advance NeoPixel animation by one step
     
     // NeoPixel step functions for color transitions
     void neoPixelGradualFade(uint8_t startR, uint8_t startG, uint8_t startB,

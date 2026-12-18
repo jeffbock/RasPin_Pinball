@@ -133,7 +133,7 @@ void PBEngine::pbeUpdateStatePlayerEnd(stInputMessage inputMessage){
 
                 // Clean up PlayerEnd state and return to main gameplay
                 m_playerEndInitialized = false;
-                m_tableState           = PBTableState::PBTBL_MAIN;
+                pbeSetTableState(PBTableState::PBTBL_MAIN);
                 m_tableSubScreenState  = static_cast<int>(PBTBLMainScreenState::MAIN_NORMAL);
                 pbeClearScreenRequests();
                 pbeRequestScreen(PBTableState::PBTBL_MAIN,

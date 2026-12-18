@@ -20,6 +20,7 @@
 bool PBEngine::pbeRenderGameScreen(unsigned long currentTick, unsigned long lastTick){
 
     bool success = false;
+    if (!m_tablePresetInitialized) pbeSetTableState(m_tableState);
 
     // Request appropriate priority 0 screen based on current table state
     // The optimization in pbeRequestScreen prevents duplicate requests
@@ -151,10 +152,34 @@ bool PBEngine::pbeRenderGameScreen(unsigned long currentTick, unsigned long last
 // MAIN STATE UPDATE DISPATCH
 // ========================================================================
 
+void PBEngine::pbeSetTableState(PBTableState state) {
+    if (m_tablePresetInitialized && m_tableState == state) return;
+    const char* mode = nullptr;
+    switch (state) {
+        case PBTableState::PBTBL_INIT: mode = "init"; break;
+        case PBTableState::PBTBL_START: mode = "start"; break;
+        case PBTableState::PBTBL_MAIN: mode = "main"; break;
+        case PBTableState::PBTBL_RESET: mode = "reset"; break;
+        case PBTableState::PBTBL_GAMEEND: mode = "gameend"; break;
+        case PBTableState::PBTBL_PLAYEREND: mode = "playerend"; break;
+        case PBTableState::PBTBL_INTOWER: mode = "intower"; break;
+        case PBTableState::PBTBL_DRAGONMULTIBALL: mode = "dragonmultiball"; break;
+        default:
+            pbeSendConsole("RasPin: ERROR: Invalid table state for light preset");
+            return;
+    }
+    m_tableState = state;
+    m_tablePresetInitialized = true;
+    pbeApplyLightPreset(mode);
+}
+
 //
 // Main State Loop for Pinball Table
 //
 void PBEngine::pbeUpdateGameState(stInputMessage inputMessage){
+    if (!m_tablePresetInitialized) {
+        pbeSetTableState(m_tableState);
+    }
     
     // Check for reset button press first, regardless of current state (unless already in reset)
     if (m_tableState != PBTableState::PBTBL_RESET) {
@@ -166,7 +191,7 @@ void PBEngine::pbeUpdateGameState(stInputMessage inputMessage){
                 m_ScreenBeforeResetSubState = m_currentDisplayedSubScreen;
                 m_hasScreenBeforeReset = (m_currentDisplayedTableState != PBTableState::PBTBL_END);
                 m_ResetButtonPressed = true;
-                m_tableState = PBTableState::PBTBL_RESET;
+                pbeSetTableState(PBTableState::PBTBL_RESET);
                 
                 // Clear all pending screen requests and queue reset screen
                 pbeClearScreenRequests();

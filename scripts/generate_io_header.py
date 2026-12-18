@@ -81,13 +81,16 @@ def validate_entry(entry, schema, section, index, errors):
 
     # Warn about unknown fields (skip _docs fields)
     for field in entry:
-        if field not in schema and not field.startswith("_"):
+        if (field not in schema and not field.startswith("_") and
+                not (section == "output" and field in {"light", "color", "rgbGroup"})):
             errors.append(f"{section} '{entry_id}': unknown field '{field}'")
 
 
 def validate_outputs(outputs, errors):
     """Validate all output entries."""
     seen_ids = set()
+    led_outputs = []
+    led_pins = set()
 
     for i, o in enumerate(outputs):
         validate_entry(o, OUTPUT_SCHEMA, "output", i, errors)
@@ -112,11 +115,56 @@ def validate_outputs(outputs, errors):
         if isinstance(board, str) and board and board not in VALID_BOARD:
             errors.append(f"output '{oid}': invalid board '{board}', "
                           f"must be one of: {', '.join(sorted(VALID_BOARD))}")
+        if "light" in o:
+            if not isinstance(o["light"], bool):
+                errors.append(f"output '{oid}': field 'light' must be bool")
+            elif o["light"] and board != "RASPI":
+                errors.append(f"output '{oid}': only RASPI outputs may opt in as GPIO lights")
+        if "color" in o:
+            if board != "LED" or o["color"] not in ("white", "red", "green", "blue"):
+                errors.append(f"output '{oid}': color must be white, red, green, or blue on an LED")
+        if "rgbGroup" in o:
+            if type(o["rgbGroup"]) is not bool or board != "LED":
+                errors.append(f"output '{oid}': rgbGroup must be a boolean on an LED")
+        if board == "LED":
+            led_outputs.append(o)
+            pin, board_index = o.get("pin"), o.get("boardIdx")
+            if type(pin) is not int or not 0 <= pin < 16:
+                errors.append(f"output '{oid}': LED pin must be 0..15")
+            if type(board_index) is not int or not 0 <= board_index < 15:
+                errors.append(f"output '{oid}': LED boardIdx must be 0..14")
+            if type(pin) is int and type(board_index) is int:
+                physical = (board_index, pin)
+                if physical in led_pins:
+                    errors.append(f"output '{oid}': duplicate LED board/pin {physical}")
+                led_pins.add(physical)
         state = o.get("state", "")
         if isinstance(state, str) and state and state not in VALID_STATE:
             errors.append(f"output '{oid}': invalid state '{state}', "
                           f"must be one of: {', '.join(sorted(VALID_STATE))}")
 
+    index = 0
+    while index < len(led_outputs):
+        output = led_outputs[index]
+        if output.get("rgbGroup") is not True:
+            index += 1
+            continue
+        group = led_outputs[index:index + 3]
+        pins = [item.get("pin") for item in group]
+        boards = [item.get("boardIdx") for item in group]
+        colors = [item.get("color", "white") for item in group]
+        valid = (len(group) == 3 and all(item.get("rgbGroup") is True for item in group)
+                 and all(type(pin) is int for pin in pins)
+                 and all(type(board) is int for board in boards)
+                 and all(isinstance(color, str) for color in colors)
+                 and len(set(boards)) == 1 and set(colors) == {"red", "green", "blue"})
+        if valid:
+            pins.sort()
+            valid = pins[1] == pins[0] + 1 and pins[2] == pins[0] + 2
+        if not valid:
+            errors.append(f"output '{output.get('id', index)}': invalid RGB group; "
+                          "three consecutive LEDs must have adjacent pins on one board and one of each RGB color")
+        index += 3
     return seen_ids
 
 

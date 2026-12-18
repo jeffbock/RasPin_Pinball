@@ -368,7 +368,7 @@ Load Model → Create Instance → Set Position/Properties → Animate → Rende
 - Individual LED on/off/brightness control
 - Group operations (chip-wide dimming/blinking)
 - Animated sequences with multiple loop modes
-- Deferred message queue during sequences
+- Live mode updates beneath sequences
 - RGB addressable LED strip control (NeoPixels/WS2812B)
 
 **LED Sequence Flow:**
@@ -1041,7 +1041,9 @@ Edit io_definitions.json:
         {id, idx, name, msg, pin, board, boardIdx, onMs, offMs}
 
 Run: python scripts/generate_io_header.py
-    → regenerates src/io_defs_generated.h with IDI_*/IDO_* #defines
+     python scripts/generate_neopixel_header.py
+     python scripts/generate_light_animations.py
+    → regenerates I/O and lighting definitions in src/system
     → rebuild the project to pick up changes
 ```
 
@@ -1198,7 +1200,7 @@ Debouncing:
 ```
 Sequence System:
     • Hardware handles PWM timing
-    • Deferred messages during sequences
+    • Live mode updates beneath sequences
     • Group operations affect entire chip
 ```
 

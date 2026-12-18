@@ -37,7 +37,7 @@ bool PBEngine::pbeRenderInitScreen(unsigned long currentTick, unsigned long last
     
     // Transition to start screen
     m_RestartTable = true;  // Initialize start screen on next render
-    m_tableState = PBTableState::PBTBL_START;
+    pbeSetTableState(PBTableState::PBTBL_START);
     return true;
 }
 

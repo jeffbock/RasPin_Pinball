@@ -1,0 +1,25 @@
+{
+  "animations": [
+    {
+      "id": "test_pulse",
+      "name": "Test Pulse",
+      "chain": "NEO0",
+      "loop": "loop",
+      "steps": [
+        {"durationMs": 2000, "values": [{"id": 0, "argb": "#ffff00ff"}]},
+        {"durationMs": 2000, "values": [{"id": 0, "argb": "#ff000000"}]}
+      ]
+    }
+  ],
+  "presets": [
+    {"id": "pregame", "name": "Pre-game", "chain": "ALL", "defaultArgb": "#ff000000", "values": []},
+    {"id": "init", "name": "Game initialization", "chain": "ALL", "defaultArgb": "#ff000000", "values": []},
+    {"id": "start", "name": "Game start", "chain": "ALL", "defaultArgb": "#ff000000", "values": []},
+    {"id": "main", "name": "Main play", "chain": "ALL", "defaultArgb": "#ff000000", "values": []},
+    {"id": "reset", "name": "Reset", "chain": "ALL", "defaultArgb": "#ff000000", "values": []},
+    {"id": "gameend", "name": "Game end", "chain": "ALL", "defaultArgb": "#ff000000", "values": []},
+    {"id": "playerend", "name": "Player end", "chain": "ALL", "defaultArgb": "#ff000000", "values": []},
+    {"id": "intower", "name": "In Tower", "chain": "ALL", "defaultArgb": "#ff000000", "values": []},
+    {"id": "dragonmultiball", "name": "Dragon Multiball", "chain": "ALL", "defaultArgb": "#ff000000", "values": []}
+  ]
+}

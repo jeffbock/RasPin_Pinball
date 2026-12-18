@@ -20,8 +20,8 @@
 enum PBPinState {
     PB_ON = 0,
     PB_OFF = 1,
-    PB_BLINK = 2,
-    PB_BRIGHTNESS = 3
+    PB_BLINK = 2,      // Legacy light-control state; planned for deprecation
+    PB_BRIGHTNESS = 3  // Legacy light-control state; planned for deprecation
 };
 
 // NeoPixel index constant for all pixels
@@ -75,17 +75,24 @@ struct stInputDef{
     bool autoOutputUsePulse;  // true = pulse output, false = track input state
 };
 
+#include "PBLighting.h"
+
 // Output defintions
 // Input message structs and types
 enum PBOutputMsg {
     PB_OMSG_LED = 1,
+    // Legacy chip-level light APIs; planned for deprecation.
     PB_OMSG_LEDCFG_GROUPDIM = 2,
     PB_OMSG_LEDCFG_GROUPBLINK = 3,
     PB_OMSG_LEDSET_BRIGHTNESS = 4,
     PB_OMSG_LED_SEQUENCE = 5,
     PB_OMSG_GENERIC_IO = 6,
     PB_OMSG_NEOPIXEL = 7,
-    PB_OMSG_NEOPIXEL_SEQUENCE = 8
+    PB_OMSG_NEOPIXEL_SEQUENCE = 8,
+    PB_OMSG_LIGHT_ANIMATION = 9,
+    PB_OMSG_LIGHT_PRESET = 10,
+    PB_OMSG_LIGHT_SET = 11,
+    PB_OMSG_LIGHT_BLINK = 12
 };
 
 // Placeholder - there are probably items to add here
@@ -100,7 +107,14 @@ struct stOutputDef{
     unsigned int onTimeMS;
     unsigned int offTimeMS;
     unsigned int neoPixelIndex;  // Index of specific NeoPixel LED in chain (for single pixel operations)
+    bool isLight;                // LED, NeoPixel, or explicitly configured GPIO LED
+    PBLightType lightType = PBLightType::White;
+    bool rgbMember = false;
 };
+
+inline bool IsDiagnosticIOOutput(const stOutputDef& output) {
+    return output.boardType == PB_IO || (output.boardType == PB_RASPI && !output.isLight);
+}
 
 // Input and output ID defines are auto-generated from io_definitions.json
 // To add/change inputs or outputs, edit io_definitions.json and run:
@@ -148,6 +162,7 @@ enum LEDState {
     LEDGroup
 };
 
+// Legacy chip-wide mode, planned for deprecation.
 enum LEDGroupMode {
     GroupModeDimming,   // Group mode set to dimming only
     GroupModeBlinking   // Group mode set to blinking
@@ -169,11 +184,13 @@ public:
     LEDDriver(uint8_t address);
     ~LEDDriver();
 
+    // Group mode and external brightness control are planned for deprecation.
     void SetGroupMode(LEDGroupMode groupMode, unsigned int brightness, unsigned int msTimeOn, unsigned int msTimeOff);
     void StageLEDControl(bool setAll, unsigned int LEDIndex, LEDState state);
     void StageLEDControl(unsigned int registerIndex, uint8_t value);
     void SyncStagedWithHardware(unsigned int registerIndex);  // Sync m_ledControl with m_currentControl
     void StageLEDBrightness(bool setAll, unsigned int LEDIndex, uint8_t brightness);
+    bool SendStagedLEDBrightness(unsigned int LEDIndex);
     void SendStagedLED();
     LEDGroupMode GetGroupMode() const;
     bool HasStagedChanges() const;
@@ -303,7 +320,14 @@ struct stNeoPixelNode {
     uint8_t stagedGreen;
     uint8_t stagedBlue;
     uint8_t stagedBrightness;
+    bool dirty;
 };
+
+inline uint8_t PBScaleNeoPixelBrightness(uint8_t color, uint8_t brightness) {
+    if (brightness == 0) return 0;
+    if (brightness == 255) return color;
+    return static_cast<uint8_t>((static_cast<uint32_t>(color) * brightness + 127) / 255);
+}
 
 // NeoPixel timing and safety constants
 // Maximum recommended LEDs per driver to keep interrupt disable time < 2ms
@@ -385,6 +409,7 @@ public:
     
     // Check if there are staged changes
     bool HasStagedChanges() const;
+    bool IsPixelStaged(unsigned int ledIndex) const;
     
     // Set timing method (must be set before calling SendStagedNeoPixels)
     // Note: Once set to DISABLED, cannot be changed
@@ -411,7 +436,9 @@ private:
     unsigned int m_numLEDs;        // Number of LEDs in the string
     stNeoPixelNode* m_nodes;       // Pointer to node array (from g_NeoPixelNodeArray)
     bool m_hasChanges;             // Flag indicating staged changes exist
+    unsigned int m_dirtyCount;
     bool m_gpioInitialized;        // Flag indicating GPIO has been initialized
+    bool m_transmissionFailed;
     NeoPixelTimingMethod m_timingMethod;  // Timing method to use
     stNeoPixelInstrumentation m_instrumentation;  // Timing instrumentation data
     
@@ -434,9 +461,7 @@ private:
     // Helper function to apply brightness scaling to a color component
     // Optimized using bit shifting for better performance
     inline uint8_t ApplyBrightness(uint8_t color, uint8_t brightness) const {
-        // Fast approximation: (color * brightness + 127) >> 8
-        // Provides similar accuracy to division by 255 with faster execution
-        return (uint8_t)((((uint16_t)color * brightness) + 127) >> 8);
+        return PBScaleNeoPixelBrightness(color, brightness);
     }
     
     // Helper function to send RGB data for a single LED using SK6812 timing

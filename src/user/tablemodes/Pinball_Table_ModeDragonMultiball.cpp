@@ -35,7 +35,7 @@ bool PBEngine::pbeRenderDragonMultiball(unsigned long currentTick, unsigned long
         if (currentTick - m_dragonMultiballResultTick >= 1500UL) {
             pbeExitMode(PBTableMode::MODE_INTOWER, currentTick);
             pbeEnterMode(PBTableMode::MODE_NORMAL_PLAY, currentTick);
-            m_tableState = PBTableState::PBTBL_MAIN;
+            pbeSetTableState(PBTableState::PBTBL_MAIN);
         }
     }
     return true;

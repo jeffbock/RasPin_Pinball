@@ -417,7 +417,7 @@ void PBEngine::pbeUpdateStateGameEnd(stInputMessage inputMessage){
                     m_playerStates[i].reset(m_saveFileData.ballsPerGame);
                     m_playerStates[i].enabled = false;
                 }
-                m_tableState = PBTableState::PBTBL_START;
+                pbeSetTableState(PBTableState::PBTBL_START);
                 m_tableSubScreenState = static_cast<int>(PBTBLStartScreenState::START_START);
                 m_RestartTable = true;
                 pbeClearScreenRequests();
