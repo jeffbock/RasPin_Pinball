@@ -74,7 +74,13 @@ int main() {
     Press(IDI_RFLIP);
     Press(IDI_RACTIVATE);
     assert(g_PBEngine.pbeGetMainState() == PB_DIAGNOSTICS);
-    for (int i = 0; i < 5; ++i) Press(IDI_RFLIP);
+    assert(g_diagnosticsMenu.at(0) == "Test Input/Output");
+    assert(g_diagnosticsMenu.at(1) == "Light Test");
+    assert(g_diagnosticsMenu.at(2) == "Run Benchmark");
+    assert(g_diagnosticsMenu.at(3) == "I/O Overlay: ");
+    assert(g_diagnosticsMenu.at(4) == "Show FPS: ");
+    assert(g_diagnosticsMenu.at(5) == "Show Console");
+    Press(IDI_RFLIP);
     Press(IDI_RACTIVATE);
     assert(g_PBEngine.pbeGetMainState() == PB_LIGHTTEST);
 
@@ -396,4 +402,28 @@ int main() {
     assert(PBProcessOutput());
     assert(!neo.HasStagedChanges());
 
+    Press(IDI_LFLIP);
+    Press(IDI_RACTIVATE);
+    assert(g_PBEngine.pbeGetMainState() == PB_TESTMODE);
+    Press(IDI_LACTIVATE);
+    Press(IDI_RACTIVATE);
+    assert(g_PBEngine.pbeGetMainState() == PB_DIAGNOSTICS);
+    Press(IDI_RFLIP);
+    Press(IDI_RFLIP);
+    Press(IDI_RACTIVATE);
+    assert(g_PBEngine.pbeGetMainState() == PB_BENCHMARK);
+    g_PBEngine.m_BenchmarkDone = true;
+    Press(IDI_START);
+    assert(g_PBEngine.pbeGetMainState() == PB_DIAGNOSTICS);
+    Press(IDI_RFLIP);
+    const bool overlay = g_PBEngine.m_EnableOverlay;
+    Press(IDI_RACTIVATE);
+    assert(g_PBEngine.m_EnableOverlay != overlay);
+    Press(IDI_RFLIP);
+    const bool fps = g_PBEngine.m_ShowFPS;
+    Press(IDI_RACTIVATE);
+    assert(g_PBEngine.m_ShowFPS != fps);
+    Press(IDI_RFLIP);
+    Press(IDI_RACTIVATE);
+    assert(g_PBEngine.pbeGetMainState() == PB_BOOTUP);
 }

@@ -1329,11 +1329,11 @@ bool PBEngine::pbeRenderDiagnostics(unsigned long currentTick, unsigned long las
     gfxSetRotateDegrees(m_StartMenuSwordId, 0.0f, false);
 
     // Add the extra data to the menu strings before displaying
-    if (m_EnableOverlay) tempMenu[2] += PB_ON_TEXT;
-    else tempMenu[2] += PB_OFF_TEXT;
-    
-    if (m_ShowFPS) tempMenu[3] += PB_ON_TEXT;
+    if (m_EnableOverlay) tempMenu[3] += PB_ON_TEXT;
     else tempMenu[3] += PB_OFF_TEXT;
+
+    if (m_ShowFPS) tempMenu[4] += PB_ON_TEXT;
+    else tempMenu[4] += PB_OFF_TEXT;
         
     // Render the menu items with shadow depending on the selected item
     pbeRenderGenericMenu(m_StartMenuSwordId, m_StartMenuFontId, m_CurrentDiagnosticsItem, (PB_SCREENWIDTH/2) - 500, 200, 2, &tempMenu, true, true, 64, 0, 255, 255, 8);
@@ -2557,26 +2557,26 @@ void PBEngine::pbeUpdateState(stInputMessage inputMessage){
             if (((inputMessage.inputId == IDI_RACTIVATE) || (inputMessage.inputId == IDI_LACTIVATE)) && inputMessage.inputState == PB_ON){
                 switch (m_CurrentDiagnosticsItem) {
                     case (0): m_mainState = PB_TESTMODE; m_RestartTestMode = true; m_EnableOverlay = false; break;
-                    case (1): m_mainState = PB_BENCHMARK; m_RestartBenchmark = true; break;
-                    case (2): if ((inputMessage.inputId == IDI_RACTIVATE) || (inputMessage.inputId == IDI_LACTIVATE)) {
+                    case (1): pbeBeginLightTest(); m_mainState = PB_LIGHTTEST; break;
+                    case (2): m_mainState = PB_BENCHMARK; m_RestartBenchmark = true; break;
+                    case (3): if ((inputMessage.inputId == IDI_RACTIVATE) || (inputMessage.inputId == IDI_LACTIVATE)) {
                         if (m_EnableOverlay) m_EnableOverlay = false;
                         else m_EnableOverlay = true;
                         g_PBEngine.m_soundSystem.pbsPlayEffect(SOUNDCLICK);
                     }
                     break;
-                    case (3): if ((inputMessage.inputId == IDI_RACTIVATE) || (inputMessage.inputId == IDI_LACTIVATE)) {
+                    case (4): if ((inputMessage.inputId == IDI_RACTIVATE) || (inputMessage.inputId == IDI_LACTIVATE)) {
                         if (m_ShowFPS) m_ShowFPS = false;
                         else m_ShowFPS = true;
                         g_PBEngine.m_soundSystem.pbsPlayEffect(SOUNDCLICK);
                     }
                     break;
-                    case (4): if ((inputMessage.inputId == IDI_RACTIVATE) || (inputMessage.inputId == IDI_LACTIVATE)) {
+                    case (5): if ((inputMessage.inputId == IDI_RACTIVATE) || (inputMessage.inputId == IDI_LACTIVATE)) {
                         m_mainState = PB_BOOTUP;
                         m_RestartBootUp = true;
                         g_PBEngine.m_soundSystem.pbsPlayEffect(SOUNDCLICK);
                     }
                     break;
-                    case (5): pbeBeginLightTest(); m_mainState = PB_LIGHTTEST; break;
                     default: break;
                 }
             }
