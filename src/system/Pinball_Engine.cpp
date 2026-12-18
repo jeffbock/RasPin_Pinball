@@ -1336,7 +1336,7 @@ bool PBEngine::pbeRenderDiagnostics(unsigned long currentTick, unsigned long las
     else tempMenu[3] += PB_OFF_TEXT;
         
     // Render the menu items with shadow depending on the selected item
-    pbeRenderGenericMenu(m_StartMenuSwordId, m_StartMenuFontId, m_CurrentDiagnosticsItem, (PB_SCREENWIDTH/2) - 500, 250, 25, &tempMenu, true, true, 64, 0, 255, 255, 8);
+    pbeRenderGenericMenu(m_StartMenuSwordId, m_StartMenuFontId, m_CurrentDiagnosticsItem, (PB_SCREENWIDTH/2) - 500, 200, 2, &tempMenu, true, true, 64, 0, 255, 255, 8);
 
     gfxSetColor(m_defaultFontSpriteId, 255, 255, 255, 255);
     gfxRenderShadowString(m_defaultFontSpriteId, "Start = exit", PB_SCREENWIDTH - 130, PB_SCREENHEIGHT - 25, 1, GFX_TEXTLEFT, 0,0,0,255,2);
